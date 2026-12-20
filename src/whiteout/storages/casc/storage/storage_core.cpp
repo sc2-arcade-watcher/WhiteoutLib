@@ -370,6 +370,13 @@ const EncodingEntry* Storage::Impl::resolveEncoding(const RootEntry& re) const {
     return nullptr;
 }
 
+const EncodingEntry* Storage::Impl::encodingEntryByCKeyName(std::string_view name) const {
+    std::array<u8, 16> cKey{};
+    if (!storages::common::hexDecode(name, cKey.data(), cKey.size()) || isZeroKey(cKey))
+        return nullptr;
+    return encodingTable.findByCKey(cKey);
+}
+
 void Storage::Impl::ensureEncodingReferenced() const {
     std::call_once(m_encodingReferencedFlag, [this]() {
         // entries() forces ensureFullyParsed, which we need for pointer math.
@@ -1041,6 +1048,19 @@ std::optional<std::vector<u8>> Storage::readFile(const std::string& cascPath, u3
     OverlayKey const key{normalized, std::nullopt};
     auto entries = m_impl->root ? m_impl->root->findByNormalizedPath(normalized)
                                 : std::vector<const RootEntry*>{};
+    // A name the root doesn't know may be an unnamed entry's CKey, as enumerate() lists it.
+    bool const pendingWrite =
+        m_impl->writeOverlay && m_impl->writeOverlay->pendingWrites.count(key) != 0;
+    if (entries.empty() && !pendingWrite) {
+        if (const EncodingEntry* enc = m_impl->encodingEntryByCKeyName(normalized)) {
+            auto data = m_impl->resolveCKey(enc->cKey);
+            if (data.empty() && enc->fileSize != 0) {
+                s_lastError = kFileNotFound;
+                return std::nullopt;
+            }
+            return data;
+        }
+    }
     return m_impl->readFileResolved(key, entries, localeFlags);
 }
 
@@ -1480,7 +1500,9 @@ bool Storage::fileExists(const std::string& cascPath) const {
             return false;
     }
 
-    return m_impl->root && m_impl->root->hasPath(normalized);
+    if (m_impl->root && m_impl->root->hasPath(normalized))
+        return true;
+    return m_impl->encodingEntryByCKeyName(normalized) != nullptr;
 }
 
 bool Storage::fileExists(i32 fileId, FileIdHint hint) const {
@@ -1512,9 +1534,13 @@ std::optional<u64> Storage::fileSize(const std::string& cascPath) const {
         return std::nullopt;
     std::shared_lock const lock(m_impl->mutex);
 
-    auto entries = m_impl->root->findByNormalizedPath(normalizeCascPath(cascPath));
-    if (entries.empty())
+    auto normalized = normalizeCascPath(cascPath);
+    auto entries = m_impl->root->findByNormalizedPath(normalized);
+    if (entries.empty()) {
+        if (const EncodingEntry* enc = m_impl->encodingEntryByCKeyName(normalized))
+            return enc->fileSize;
         return std::nullopt;
+    }
     if (entries[0]->fileSize > 0)
         return entries[0]->fileSize;
 
@@ -1553,8 +1579,20 @@ std::optional<FileFullInfo> Storage::fileInfo(const std::string& cascPath) const
     if (!m_impl->ensureLoaded())
         return std::nullopt;
     std::shared_lock const lock(m_impl->mutex);
-    return m_impl->fileInfoResolved(
-        m_impl->root->findByNormalizedPath(normalizeCascPath(cascPath)));
+    auto normalized = normalizeCascPath(cascPath);
+    auto entries = m_impl->root->findByNormalizedPath(normalized);
+    if (entries.empty()) {
+        const EncodingEntry* enc = m_impl->encodingEntryByCKeyName(normalized);
+        if (!enc)
+            return std::nullopt;
+        FileFullInfo info;
+        info.cKey = enc->cKey;
+        info.eKey = enc->eKey;
+        info.fileSize = enc->fileSize;
+        info.path = normalized;
+        return info;
+    }
+    return m_impl->fileInfoResolved(entries);
 }
 
 std::optional<FileFullInfo> Storage::fileInfo(i32 fileId, FileIdHint hint) const {
