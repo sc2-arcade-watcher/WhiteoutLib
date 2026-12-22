@@ -57,6 +57,10 @@ std::array<u8, kArchiveEntryHeaderSize> makeLocalEntryHeader(const std::array<u8
                                                              u32 blobSize, u32 archiveIndex,
                                                              u32 archiveOffset);
 
+/// @return true if writeStorage() can write a root of this format. The formats it
+///         cannot write would come out as TVFS roots.
+bool canWriteRoot(RootFormat format);
+
 /// Build and persist a complete CASC storage to disk.
 /// @param outputDir  Directory to write the storage into.
 /// @param entries    All files to include.
