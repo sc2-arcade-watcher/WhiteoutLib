@@ -1030,6 +1030,10 @@ void IndexTable::insert(const IndexEntry& entry) {
     m_entries.insertOrAssign(h, entry);
 }
 
+const IndexEntry* IndexTable::insertWouldReplace(std::span<const u8> eKey) const {
+    return m_entries.find(eKeyHash(eKey.first(9)));
+}
+
 // ============================================================================
 // IndexTable::serialize
 // ============================================================================
