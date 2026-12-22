@@ -5,7 +5,6 @@
 #include "../../common/bit_reader.h"
 #include "../../common/jenkins.h"
 #include "../../common/mapped_file.h"
-#include "../../common/md5.h"
 #include "index.h"
 
 #include <whiteout/utils/job_group.h>
@@ -79,6 +78,15 @@ static constexpr int kIdxNumBuckets = 16;
 /// Index file version written during serialization.
 static constexpr u16 kIdxWriteVersion = 7;
 
+/// Header value at +0x10 in the client's files: the offset span the index covers.
+static constexpr u64 kIdxSpan = 0x4000000000;
+
+/// The client appends to a journal behind the entries: it starts on a page
+/// boundary, needs this much zeroed room, and the file ends on a 64 KiB multiple.
+static constexpr size_t kIdxJournalAlign = 0x1000;
+static constexpr size_t kIdxJournalMinSize = 0x7800;
+static constexpr size_t kIdxFileAlign = 0x10000;
+
 // ============================================================================
 // Internal Structures
 // ============================================================================
@@ -114,7 +122,7 @@ static bool parseIdxHeader(const u8* data, size_t fileSize, IdxHeader& hdr) {
     //   +9: u8  storageOffsetLen
     //  +10: u8  eKeyLen
     //  +11: u8  offsetHighBits
-    //  +12: u32 flags/padding
+    //  +12: u64 span (0x4000000000, not read)
 
     const u8* h = data + 4; // Skip the headerDataSize u32.
     // Skip the 4-byte inner checksum.
@@ -1076,17 +1084,16 @@ std::vector<std::pair<std::string, std::vector<u8>>> IndexTable::serialize() con
         // times).  This lets CascLib load all 16 buckets without hitting a gap.
         u32 guardedBlockSize = (dataSize > 0) ? dataSize : 1;
 
-        // Build idx file: header area + entry data + padding to 4096
+        // Build idx file: header area + entry data + zeroed journal, no footer.
         // Layout: [headerDataSize:4][headerHash:4][headerFields:16][padding:8]
-        //         [segmentSize:4][segmentHash:4][entryData...]
+        //         [segmentSize:4][segmentHash:4][entryData...][zeros...]
         size_t const entryDataStart = kIdxEntryDataOffset;
-        size_t const fileSize = entryDataStart + dataSize;
-        // Pad to 4096-byte boundary, plus 16 bytes for footer hash.
-        size_t padded = ((fileSize + 4095) / 4096) * 4096;
-        if (padded < fileSize + 16)
-            padded += 4096;
+        size_t const journalStart =
+            (entryDataStart + dataSize + kIdxJournalAlign - 1) & ~(kIdxJournalAlign - 1);
+        size_t const fileSize =
+            (journalStart + kIdxJournalMinSize + kIdxFileAlign - 1) & ~(kIdxFileAlign - 1);
 
-        std::vector<u8> file(padded, 0);
+        std::vector<u8> file(fileSize, 0);
 
         // Write header block (16 bytes at offset 4).
         u32 headerDataSize = 16;
@@ -1101,6 +1108,7 @@ std::vector<std::pair<std::string, std::vector<u8>>> IndexTable::serialize() con
         file[13] = kOffsetLen;
         file[14] = kEKeyLen;
         file[15] = kHighBits;
+        std::memcpy(file.data() + 16, &kIdxSpan, 8);
 
         // Segment size at offset 32 (GuardedBlock2.BlockSize).
         std::memcpy(file.data() + 32, &guardedBlockSize, 4);
@@ -1139,10 +1147,6 @@ std::vector<std::pair<std::string, std::vector<u8>>> IndexTable::serialize() con
             }
             std::memcpy(file.data() + 36, &pc, 4);
         }
-
-        // Footer hash (last 16 bytes): MD5 of entry data (used by archive index validation).
-        auto dataMd5 = common::md5Hash(std::span(file.data() + entryDataStart, dataSize));
-        std::memcpy(file.data() + padded - 16, dataMd5.data(), 16);
 
         // Filename: {bucket:02x}00000001.idx
         char name[32];

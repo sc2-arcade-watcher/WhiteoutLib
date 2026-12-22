@@ -6,6 +6,7 @@
 #include "../src/whiteout/storages/casc/tables/index.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <cstdlib>
@@ -19,7 +20,7 @@ using namespace whiteout::storages::casc;
 
 static std::string findCorpusBase() {
     for (auto& p : {"Corpus/CASC", "../Corpus/CASC", "../../Corpus/CASC",
-                     "C:/Projects/WhiteoutLib/Corpus/CASC"}) {
+                    "C:/Projects/WhiteoutLib/Corpus/CASC"}) {
         if (std::filesystem::exists(p))
             return p;
     }
@@ -28,7 +29,9 @@ static std::string findCorpusBase() {
 
 TEST_CASE("Load D3 .idx files", "[casc][index][corpus]") {
     auto corpus = findCorpusBase();
-    if (corpus.empty()) { SKIP("Corpus not found"); }
+    if (corpus.empty()) {
+        SKIP("Corpus not found");
+    }
 
     auto table = IndexTable::load(corpus + "/Diablo III/Data");
     CHECK(table.entryCount() > 0);
@@ -37,7 +40,9 @@ TEST_CASE("Load D3 .idx files", "[casc][index][corpus]") {
 
 TEST_CASE("Load WC3 .idx files", "[casc][index][corpus]") {
     auto corpus = findCorpusBase();
-    if (corpus.empty()) { SKIP("Corpus not found"); }
+    if (corpus.empty()) {
+        SKIP("Corpus not found");
+    }
 
     auto table = IndexTable::load(corpus + "/Warcraft III/Data");
     CHECK(table.entryCount() > 0);
@@ -46,7 +51,9 @@ TEST_CASE("Load WC3 .idx files", "[casc][index][corpus]") {
 
 TEST_CASE("Index lookup nonexistent EKey", "[casc][index][corpus]") {
     auto corpus = findCorpusBase();
-    if (corpus.empty()) { SKIP("Corpus not found"); }
+    if (corpus.empty()) {
+        SKIP("Corpus not found");
+    }
 
     auto table = IndexTable::load(corpus + "/Warcraft III/Data");
     std::array<u8, 9> fakeKey{};
@@ -154,4 +161,97 @@ TEST_CASE("Index serialize files each key under its bucket and loads it back", "
         }
     }
     std::filesystem::remove_all(dir);
+}
+
+// The client's layout: span in the header, records, zeros for its journal, no
+// footer. reference.bin holds the expected files (see its README).
+TEST_CASE("Index serialize writes the client's .idx layout", "[casc][index]") {
+    namespace fs = std::filesystem;
+    std::ifstream in(fs::path(WHITEOUT_CASC_IDX_FIXTURE_DIR) / "reference.bin", std::ios::binary);
+    REQUIRE(in);
+
+    std::vector<std::vector<u8>> expected(16);
+    std::vector<IndexEntry> entries;
+    IndexTable table;
+    for (auto& file : expected) {
+        u32 size = 0, prefix = 0;
+        in.read(reinterpret_cast<char*>(&size), 4);
+        in.read(reinterpret_cast<char*>(&prefix), 4);
+        REQUIRE(in);
+        file.assign(size, 0);
+        in.read(reinterpret_cast<char*>(file.data()), prefix);
+        REQUIRE(in);
+        for (size_t off = 40; off + 18 <= prefix; off += 18) {
+            IndexEntry e;
+            std::memcpy(e.eKey.data(), file.data() + off, 9);
+            u64 packed = 0;
+            for (int i = 9; i < 14; ++i)
+                packed = (packed << 8) | file[off + i];
+            e.archiveIndex = u32(packed >> 30);
+            e.archiveOffset = u32(packed & 0x3FFFFFFF);
+            std::memcpy(&e.encodedSize, file.data() + off + 14, 4);
+            table.insert(e);
+            entries.push_back(e);
+        }
+    }
+
+    auto files = table.serialize();
+    REQUIRE(files.size() == 16);
+    fs::path const dir = fs::temp_directory_path() / "whiteout_casc_idx_layout";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "data");
+    for (size_t b = 0; b < 16; ++b) {
+        auto const& [name, bytes] = files[b];
+        INFO(name);
+        CHECK(bytes.size() == expected[b].size());
+        CHECK((bytes == expected[b]));
+        std::ofstream(dir / "data" / name, std::ios::binary)
+            .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    }
+
+    auto const u8dir = dir.u8string();
+    std::string const dataDir(u8dir.begin(), u8dir.end());
+    for (bool const lazy : {false, true}) {
+        CAPTURE(lazy);
+        auto loaded = lazy ? IndexTable::loadLazyBuckets(dataDir) : IndexTable::load(dataDir);
+        for (auto const& want : entries) {
+            auto const* got = loaded.find(std::span<const u8>(want.eKey.data(), 9));
+            REQUIRE(got != nullptr);
+            CHECK(got->archiveIndex == want.archiveIndex);
+            CHECK(got->archiveOffset == want.archiveOffset);
+            CHECK(got->encodedSize == want.encodedSize);
+        }
+        CHECK(loaded.entryCount() == entries.size());
+    }
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("Index serialize sizes files by their records", "[casc][index]") {
+    // 1818 records end just before 0x8000. One more moves the journal to the next
+    // page, and its room no longer fits in the first 64 KiB.
+    bool const oneMore = GENERATE(false, true);
+    IndexTable table;
+    for (u32 i = 0; i < (oneMore ? 1819u : 1818u); ++i) {
+        IndexEntry e;
+        e.archiveOffset = i * 64;
+        e.encodedSize = 64;
+        e.eKey[0] = e.eKey[1] = u8(i);
+        e.eKey[2] = e.eKey[3] = u8(i >> 8);
+        table.insert(e);
+    }
+    auto files = table.serialize();
+    REQUIRE(files.size() == 16);
+    CHECK(files[0].second.size() == (oneMore ? 0x20000u : 0x10000u));
+
+    // Empty buckets claim one byte of records, which CascLib accepts.
+    for (size_t b = 1; b < 16; ++b) {
+        auto const& bytes = files[b].second;
+        CHECK(bytes.size() == 0x10000);
+        u32 length = 0, hash = 0;
+        std::memcpy(&length, bytes.data() + 32, 4);
+        std::memcpy(&hash, bytes.data() + 36, 4);
+        CHECK(length == 1);
+        CHECK(hash == 0);
+    }
 }
