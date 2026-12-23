@@ -15,7 +15,8 @@
  *           ...                              // writer->error() says whether to fetch it again
  *   writer->addConfig(buildKey, buildConfig);
  *   writer->addConfig(cdnKey, cdnConfig);
- *   for (auto& index : indices)              // every index the CDN config names
+ *   for (auto& index : indices)              // every index the CDN config names; the two group
+ *                                            // indices may be left out
  *       writer->addArchiveIndex(index.key, index.bytes);
  *   writer->finish(buildInfo);
  * @endcode
@@ -55,10 +56,13 @@ struct RawStoreOptions {
 /// Writer of a new local store. Not thread-safe.
 ///
 /// Writes are buffered, so a failed write may be reported by a later call than the one that added
-/// the data. finish() reports every failure the system has reported by then, but does not wait for
-/// the data to reach the disk: an error there can go unnoticed, and a power cut soon after finish()
-/// can still damage the store. Destroying the writer before finish() leaves the blobs added so
-/// far in place, without the .idx files and .build.info that would make the folder a store.
+/// the data. Each file is flushed to the disk (fsync(), on Windows FlushFileBuffers()) once it is
+/// complete, a segment when it is closed. finish() gives .build.info its name only after all files
+/// and, except on Windows, the folders holding them have been flushed, and flushes the root folder
+/// again afterwards. How safe that is against a power cut is up to the system and the drive: on
+/// Windows the new names are left to the file system, and on macOS fsync() does not empty the
+/// drive's cache. Destroying the writer before finish() leaves the blobs added so far in place,
+/// without the .idx files and .build.info that would make the folder a store.
 class RawStoreWriter {
 public:
     ~RawStoreWriter();
@@ -103,8 +107,9 @@ public:
      * @brief Complete the store: write the .idx files, then .build.info.
      *
      * Every build in @p buildInfo must have its build config and CDN config in the store, and every
-     * index the CDN config names; each of the 16 .idx buckets must hold a blob. All of that is
-     * checked before anything is written.
+     * index the CDN config names except `archive-group` and `patch-archive-group`, which the client
+     * makes itself; each of the 16 .idx buckets must hold a blob. All of that is checked before
+     * anything is written.
      * @param buildInfo Content of .build.info, stored unchanged.
      */
     bool finish(std::span<const u8> buildInfo);

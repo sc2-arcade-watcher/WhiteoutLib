@@ -7,6 +7,7 @@
 /// All data is synthetic. tests/data/casc_raw_store holds a store made by an independent writer
 /// (see its README).
 
+#include "whiteout/common/file_sync.h"
 #include "whiteout/storages/casc/codec/blte.h"
 #include "whiteout/storages/casc/roots/mndx_writer.h"
 #include "whiteout/storages/casc/tables/encoding.h"
@@ -193,6 +194,11 @@ std::pair<std::string, Bytes> makeIndex(u32 seed, u32 pages = 2) {
     footer.insert(footer.end(), footerHash.begin(), footerHash.begin() + 8);
     out.insert(out.end(), footer.begin(), footer.end());
     return {hexEncode16(md5Hash(footer)), out};
+}
+
+/// Positions in Metadata::indices of archive-group and patch-archive-group.
+constexpr bool isGroupIndex(size_t at) {
+    return at == 2 || at == 4;
 }
 
 /// Everything besides the blobs that a store needs, and the calls that add it.
@@ -719,8 +725,13 @@ TEST_CASE("RawStoreWriter::finish names what is missing and can be called again"
     missing("config:" + meta.cdnKey);
     CHECK(writer.detail() == "config:" + meta.cdnKey);
     REQUIRE(writer.addConfig(meta.cdnKey, meta.cdn));
-    for (auto const& [key, bytes] : meta.indices) {
+    for (size_t i = 0; i < meta.indices.size(); ++i) {
+        if (isGroupIndex(i))
+            continue;
+        auto const& [key, bytes] = meta.indices[i];
         missing("index:" + key);
+        CHECK(writer.detail().find(meta.indices[2].first) == std::string::npos);
+        CHECK(writer.detail().find(meta.indices[4].first) == std::string::npos);
         REQUIRE(writer.addArchiveIndex(key, bytes));
     }
 
@@ -755,6 +766,39 @@ TEST_CASE("RawStoreWriter::finish names what is missing and can be called again"
     checkRefused(writer, writer.addConfig(meta.buildKey, meta.build), RawStoreError::BadInput);
     checkRefused(writer, writer.finish(meta.buildInfo), RawStoreError::BadInput);
     checkSameTree(readTree(dir.path), before);
+}
+
+TEST_CASE("RawStoreWriter::finish does not need the group indices", "[casc][raw_store]") {
+    TestDir dir("groups");
+    Metadata const meta;
+    auto writer = mustCreate(dir);
+    addAll(writer, manyBlobs());
+    REQUIRE(writer.addConfig(meta.buildKey, meta.build));
+    REQUIRE(writer.addConfig(meta.cdnKey, meta.cdn));
+    for (size_t i = 0; i < meta.indices.size(); ++i) {
+        if (!isGroupIndex(i))
+            REQUIRE(writer.addArchiveIndex(meta.indices[i].first, meta.indices[i].second));
+    }
+    bool const finished = writer.finish(meta.buildInfo);
+    INFO(writer.detail());
+    CHECK(finished);
+}
+
+TEST_CASE("flush_file and flush_directory report what they cannot flush", "[casc][raw_store]") {
+    using whiteout::common::flush_directory;
+    using whiteout::common::flush_file;
+    TestDir dir("sync");
+    fs::create_directories(dir.path);
+    std::ofstream(dir.path / "file") << "x";
+
+    CHECK(flush_file(dir.utf8() + "/file"));
+    CHECK_FALSE(flush_file(dir.utf8() + "/missing"));
+    CHECK(flush_directory(dir.utf8()));
+    CHECK((readAll(dir.path / "file") == Bytes{'x'}));
+#ifndef _WIN32 // flush_directory() does nothing there.
+    CHECK_FALSE(flush_directory(dir.utf8() + "/missing"));
+    CHECK_FALSE(flush_directory(dir.utf8() + "/file"));
+#endif
 }
 
 TEST_CASE("Dropping a RawStoreWriter keeps the blobs it took", "[casc][raw_store]") {
@@ -824,6 +868,62 @@ TEST_CASE("RawStoreWriter reports a failed write and stops", "[casc][raw_store]"
         auto writer = mustCreate(dir, smallSegments(0x100000));
         std::string const target = GENERATE("SC2Data/data/data.000", "SC2Data/data/0000000001.idx",
                                             "SC2Data/data/0f00000001.idx", ".build.info.tmp");
+        CAPTURE(target);
+        fill(target);
+        addAll(writer, manyBlobs());
+        meta.addTo(writer);
+        checkStopped(writer, writer.finish(meta.buildInfo));
+    }
+}
+
+TEST_CASE("RawStoreWriter works below a folder that cannot be read", "[casc][raw_store]") {
+    TestDir dir("unreadable");
+    Metadata const meta;
+    fs::create_directories(dir.path);
+    fs::permissions(dir.path, fs::perms::owner_write | fs::perms::owner_exec);
+    auto writer = RawStoreWriter::create(dir.utf8() + "/new/store");
+    bool finished = false;
+    if (writer) {
+        addAll(*writer, manyBlobs());
+        meta.addTo(*writer);
+        finished = writer->finish(meta.buildInfo);
+    }
+    fs::permissions(dir.path, fs::perms::owner_all); // So that it can be removed.
+    CHECK(finished);
+}
+
+// /dev/null takes every write and fails fsync() with EINVAL: a flush that fails.
+TEST_CASE("RawStoreWriter reports a failed flush and stops", "[casc][raw_store]") {
+    TestDir dir("flush");
+    Metadata const meta;
+    auto fill = [&](const std::string& name) { fs::create_symlink("/dev/null", dir.path / name); };
+    auto checkStopped = [&](RawStoreWriter& writer, bool result) {
+        checkRefused(writer, result, RawStoreError::WriteFailed);
+        checkRefused(writer, writer.finish(meta.buildInfo), RawStoreError::WriteFailed);
+        CHECK_FALSE(fs::exists(dir.path / ".build.info"));
+        CHECK_FALSE(fs::exists(dir.path / ".build.info.tmp"));
+    };
+
+    SECTION("of a segment, when it is closed") {
+        auto writer = mustCreate(dir);
+        fill("SC2Data/data/data.000");
+        auto const first = plainBlob(3000, 1);
+        auto const second = plainBlob(3000, 2);
+        REQUIRE(writer.addBlob(first.key, first.bytes));
+        checkStopped(writer, writer.addBlob(second.key, second.bytes));
+    }
+    SECTION("of a config") {
+        auto writer = mustCreate(dir);
+        auto const& key = meta.buildKey;
+        auto const folder = "SC2Data/config/" + key.substr(0, 2) + "/" + key.substr(2, 2);
+        fs::create_directories(dir.path / folder);
+        fill(folder + "/" + key);
+        checkStopped(writer, writer.addConfig(key, meta.build));
+    }
+    SECTION("in finish()") {
+        auto writer = mustCreate(dir, smallSegments(0x100000));
+        std::string const target =
+            GENERATE("SC2Data/data/data.000", "SC2Data/data/0000000001.idx", ".build.info.tmp");
         CAPTURE(target);
         fill(target);
         addAll(writer, manyBlobs());
