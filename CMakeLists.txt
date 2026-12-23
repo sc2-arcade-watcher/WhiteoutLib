@@ -530,6 +530,7 @@ if(WHITEOUT_ENABLE_CASC)
         src/whiteout/storages/casc/encoding_editor.cpp
         src/whiteout/storages/casc/store_verify.cpp
         src/whiteout/storages/casc/blte_encoder.cpp
+        src/whiteout/storages/casc/mndx_builder.cpp
         src/whiteout/storages/casc/roots/mar_stream.cpp
         src/whiteout/storages/casc/roots/mar_builder.cpp
         src/whiteout/storages/casc/roots/mndx_writer.cpp
