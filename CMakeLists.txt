@@ -527,6 +527,7 @@ if(WHITEOUT_ENABLE_CASC)
         src/whiteout/storages/casc/mndx_catalog.cpp
         src/whiteout/storages/casc/raw_store_writer.cpp
         src/whiteout/storages/casc/manifests.cpp
+        src/whiteout/storages/casc/encoding_editor.cpp
         src/whiteout/storages/casc/roots/mar_stream.cpp
         src/whiteout/storages/casc/roots/mar_builder.cpp
         src/whiteout/storages/casc/roots/mndx_writer.cpp
