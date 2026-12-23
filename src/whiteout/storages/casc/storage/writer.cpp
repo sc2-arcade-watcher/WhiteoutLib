@@ -66,6 +66,12 @@ std::array<u8, kArchiveEntryHeaderSize> makeLocalEntryHeader(const std::array<u8
     writeLE32(hdr.data() + 16, blobSize + kArchiveEntryHeaderSize);
     // +20 flags and +21 stay zero for a data entry.
 
+    sealLocalEntryHeader(hdr, archiveIndex, archiveOffset);
+    return hdr;
+}
+
+void sealLocalEntryHeader(std::array<u8, kArchiveEntryHeaderSize>& hdr, u32 archiveIndex,
+                          u32 archiveOffset) {
     u32 pc = kLocalHeaderSeed;
     u32 pb = 0;
     storages::common::jenkinsHashlittle2(hdr.data(), 22, pc, pb);
@@ -82,7 +88,6 @@ std::array<u8, kArchiveEntryHeaderSize> makeLocalEntryHeader(const std::array<u8
         u32 const k = (j + 26 + encodedOffset) & 3;
         hdr[26 + j] = folded[k] ^ saltBytes[k];
     }
-    return hdr;
 }
 
 /// Generate `.build.info` content.
