@@ -3,6 +3,7 @@
 
 #include <whiteout/storages/casc/raw_store_writer.h>
 
+#include "../../common/file_sync.h"
 #include "../../common/unicode_path.h"
 #include "../common/byte_order.h"
 #include "../common/hex.h"
@@ -183,6 +184,9 @@ struct RawStoreWriter::Impl {
     std::map<std::string, std::vector<std::string>> configs;
     std::set<std::string> indices;
 
+    /// Folders that got a new file or folder, to be flushed by finish().
+    std::set<std::string> folders;
+
     ~Impl() {
         // What was accepted should be on disk even if the caller stops early. Nobody is left to
         // hear of a failure.
@@ -219,6 +223,23 @@ struct RawStoreWriter::Impl {
         return storeDir + "/data/" + name;
     }
 
+    // ---- Durability ----
+
+    /// Remember the folders from the one holding @p path up to the root.
+    void noteFolders(const std::string& path) {
+        for (auto end = path.rfind('/'); end != std::string::npos && end >= root.size();
+             end = path.rfind('/', end - 1))
+            folders.insert(path.substr(0, end));
+    }
+
+    bool flushFile(const std::string& path) {
+        return whiteout::common::flush_file(path) || failWrite(path);
+    }
+
+    bool flushFolder(const std::string& path) {
+        return whiteout::common::flush_directory(path) || failWrite(path);
+    }
+
     // ---- Segments ----
 
     bool flushBuffer() {
@@ -231,7 +252,9 @@ struct RawStoreWriter::Impl {
         if (!flushBuffer())
             return false;
         segment.close(); // Flushes the stream, and fails if that or the close does.
-        return segment.good() || failWrite(segmentPath());
+        if (!segment.good())
+            return failWrite(segmentPath());
+        return flushFile(segmentPath());
     }
 
     bool write(std::span<const u8> bytes) {
@@ -251,6 +274,7 @@ struct RawStoreWriter::Impl {
             whiteout::common::open_ofstream(segmentPath(), std::ios::binary | std::ios::trunc);
         if (!segment)
             return failWrite(segmentPath());
+        noteFolders(segmentPath());
         buffer.reserve(kWriteBufferSize);
         segmentPosition = kSegmentReserved;
         return write(std::array<u8, kSegmentReserved>{});
@@ -325,7 +349,10 @@ struct RawStoreWriter::Impl {
         if (!file || !writeSpan(file, bytes))
             return failWrite(path);
         file.close();
-        return file.good() || failWrite(path);
+        if (!file.good())
+            return failWrite(path);
+        noteFolders(path);
+        return flushFile(path);
     }
 
     static std::string hexEncode(std::span<const u8> key) {
@@ -401,9 +428,18 @@ std::optional<RawStoreWriter> RawStoreWriter::create(const std::string& root,
     impl->opts = opts;
     impl->root = whiteout::common::path_to_utf8(rootPath);
     impl->storeDir = impl->root + "/" + opts.dataFolder;
+    // The folders above the root that are about to get a new name.
+    std::vector<fs::path> parents;
+    for (auto path = rootPath; !fs::exists(path, ec) && !ec; path = path.parent_path())
+        parents.push_back(path.parent_path());
+    if (ec)
+        return std::nullopt;
     fs::create_directories(whiteout::common::utf8_to_path(impl->storeDir + "/data"), ec);
     if (ec)
         return std::nullopt;
+    // Best effort: these are not the store's own, and one may be writable but not readable.
+    for (auto const& parent : parents)
+        whiteout::common::flush_directory(whiteout::common::path_to_utf8(parent));
     return RawStoreWriter(std::move(impl));
 }
 
@@ -480,7 +516,10 @@ bool RawStoreWriter::finish(std::span<const u8> buildInfo) {
     // Last, and under its own name only once complete: this file is what makes the folder a store.
     auto const buildInfoPath = m_impl->root + "/.build.info";
     auto const temporaryPath = buildInfoPath + ".tmp";
-    bool const written = m_impl->writeFile(temporaryPath, buildInfo);
+    bool written = m_impl->writeFile(temporaryPath, buildInfo);
+    // The new names have to be on the disk before the one that says the store is complete.
+    for (auto it = m_impl->folders.begin(); written && it != m_impl->folders.end(); ++it)
+        written = m_impl->flushFolder(*it);
     std::error_code ec;
     if (written)
         std::filesystem::rename(whiteout::common::utf8_to_path(temporaryPath),
@@ -488,6 +527,11 @@ bool RawStoreWriter::finish(std::span<const u8> buildInfo) {
     if (!written || ec) {
         std::filesystem::remove(whiteout::common::utf8_to_path(temporaryPath), ec);
         return m_impl->failWrite(buildInfoPath);
+    }
+    if (!m_impl->flushFolder(m_impl->root)) {
+        // A failed finish() leaves no .build.info.
+        std::filesystem::remove(whiteout::common::utf8_to_path(buildInfoPath), ec);
+        return false;
     }
     m_impl->state = Impl::State::Finished;
     return true;

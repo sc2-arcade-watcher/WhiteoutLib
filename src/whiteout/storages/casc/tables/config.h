@@ -99,8 +99,9 @@ struct CdnConfig {
 /// Parse a CDN configuration file.
 CdnConfig parseCdnConfig(std::span<const u8> data);
 
-/// Every index a CDN configuration names, as lowercase hex: archives, archive-group,
-/// patch-archives, patch-archive-group, file-index and patch-file-index.
+/// Every index a CDN configuration names that a client needs on disk, as lowercase hex: archives,
+/// patch-archives, file-index and patch-file-index. Not archive-group and patch-archive-group: the
+/// client makes those two itself.
 std::vector<std::string> parseCdnIndexKeys(std::span<const u8> data);
 
 // ============================================================================

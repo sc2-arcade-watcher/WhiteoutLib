@@ -385,9 +385,8 @@ CdnConfig parseCdnConfig(std::span<const u8> data) {
 }
 
 std::vector<std::string> parseCdnIndexKeys(std::span<const u8> data) {
-    static constexpr std::string_view kNames[] = {"archives",       "archive-group",
-                                                  "patch-archives", "patch-archive-group",
-                                                  "file-index",     "patch-file-index"};
+    static constexpr std::string_view kNames[] = {"archives", "patch-archives", "file-index",
+                                                  "patch-file-index"};
     std::vector<std::string> keys;
     for (auto const& [name, value] : parseKeyValueFile(data)) {
         if (std::find(std::begin(kNames), std::end(kNames), name) == std::end(kNames))
