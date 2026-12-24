@@ -57,13 +57,23 @@ jobs:
             -DWHITEOUT_WEM_EDIT=ON \
             -DWHITEOUT_WARNINGS_AS_ERRORS=OFF
 
+      # Goes on past test files that do not compile; their tests are then reported as failed.
       - name: Build
-        run: cmake --build build-tests --config Release --parallel 4
+        shell: bash
+        continue-on-error: true
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmake --build build-tests --config Release --parallel 4
+          else
+            cmake --build build-tests --parallel 4 -- -k
+          fi
 
       - name: Test
         shell: bash
         run: |
           test ! -e Corpus
+          # A test that needs more than 3 GB fails, instead of the machine running out of memory.
+          if [ "$RUNNER_OS" = Linux ]; then ulimit -v 3000000; fi
           ctest --test-dir build-tests -C Release -j 4 --timeout 300 \
             --output-on-failure --output-junit junit.xml > ctest.log 2>&1 || true
           tail -n 60 ctest.log
