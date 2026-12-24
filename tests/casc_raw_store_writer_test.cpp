@@ -583,9 +583,9 @@ TEST_CASE("RawStoreWriter refuses wrong calls", "[casc][raw_store]") {
         checkRefused(writer, writer.addBlob(blob.key, blob.bytes), RawStoreError::BadInput);
         checkRefused(writer, writer.addRawBlob(blob.key, noise(20, 1)), RawStoreError::BadInput);
         // The .idx keeps nine bytes of a key, so two keys that share them cannot both be found.
-        auto near = blob.key;
-        near[9] ^= 1;
-        checkRefused(writer, writer.addRawBlob(near, noise(20, 1)), RawStoreError::BadInput);
+        auto almost = blob.key;
+        almost[9] ^= 1;
+        checkRefused(writer, writer.addRawBlob(almost, noise(20, 1)), RawStoreError::BadInput);
     }
     SECTION("a key whose index slot is taken") {
         // IndexTable folds byte 8 into byte 0, so these two different keys share a slot.
