@@ -153,9 +153,9 @@ public:
      * .idx files and blobs that no build needs any more stay.
      *
      * No client may run from this call to the end of finish(). One that already runs is noticed on
-     * Windows only, and none is kept from starting, so that is up to the caller. If one changed the
-     * .idx files before finish(), that fails with RawStoreError::WriteFailed and leaves them as
-     * they are; call append() again.
+     * Windows only, and none is kept from starting, so that is up to the caller. If one has used
+     * the store by the time of finish(), that fails with RawStoreError::WriteFailed and leaves the
+     * index as it is; call append() again. A client that starts during finish() is not noticed.
      *
      * The blobs already there are not read: run verifyStore() first if they may be damaged. Configs
      * and archive indices already there count for finish() if they are good.

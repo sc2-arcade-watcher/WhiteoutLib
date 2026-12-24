@@ -177,27 +177,14 @@ enum class Holding : u8 { Whole, Part, Removed };
 /// What the records and the journal say about one key.
 class KeyState {
 public:
-    void addRecord(const LocalIdxRecord& record) {
-        m_present.push_back(spanOf(record));
-    }
-
-    /// After the last record. A blob held in part has one record for all of it and one for each
-    /// part that is there.
-    void endRecords() {
-        if (m_present.empty())
+    /// The records of a key in the order of the file: the first is the room for all of the blob,
+    /// any others are the parts that are there.
+    explicit KeyState(std::span<const LocalIdxRecord> records) {
+        if (records.empty())
             return;
-        auto const whole =
-            *std::max_element(m_present.begin(), m_present.end(), [](const Span& a, const Span& b) {
-                return a.end - a.start < b.end - b.start;
-            });
-        bool const inside = std::all_of(m_present.begin(), m_present.end(), [&](const Span& span) {
-            return span.start >= whole.start && span.end <= whole.end;
-        });
-        if (!inside)
-            return;
-        m_whole = whole;
-        if (m_present.size() > 1)
-            m_present.erase(std::find(m_present.begin(), m_present.end(), whole));
+        m_whole = spanOf(records.front());
+        for (auto const& part : records.size() > 1 ? records.subspan(1) : records)
+            m_present.push_back(spanOf(part));
     }
 
     void apply(const LocalIdxSlot& slot) {
@@ -246,7 +233,6 @@ private:
     struct Span {
         u64 start;
         u64 end;
-        bool operator==(const Span&) const = default;
     };
 
     static Span spanOf(const LocalIdxRecord& record) {
@@ -280,6 +266,7 @@ struct ExistingStore {
     std::array<Bucket, kNumBuckets> buckets;
     /// Every key in a record or in the journal, sorted.
     std::vector<std::pair<ShortKey, Holding>> keys;
+    u32 segments = 0; ///< Up to the last one the index names. Those after it are the writer's.
 
     std::optional<Holding> find(std::span<const u8> eKey) const {
         ShortKey key;
@@ -299,11 +286,10 @@ struct ExistingStore {
             slots[slot.key].push_back(&slot);
         auto const& records = idx.records;
         for (size_t first = 0; first < records.size();) {
-            KeyState state;
-            size_t next = first;
-            for (; next < records.size() && records[next].key == records[first].key; ++next)
-                state.addRecord(records[next]);
-            state.endRecords();
+            size_t next = first + 1;
+            while (next < records.size() && records[next].key == records[first].key)
+                ++next;
+            KeyState state(std::span<const LocalIdxRecord>(records).subspan(first, next - first));
             if (auto const it = slots.find(records[first].key); it != slots.end()) {
                 for (auto const* slot : it->second)
                     state.apply(*slot);
@@ -313,7 +299,7 @@ struct ExistingStore {
             first = next;
         }
         for (auto const& [key, list] : slots) {
-            KeyState state;
+            KeyState state({});
             for (auto const* slot : list)
                 state.apply(*slot);
             keys.emplace_back(key, state.holding());
@@ -804,6 +790,7 @@ struct RawStoreWriter::Impl {
             if (size < kSegmentReserved)
                 return RawAppendError::Damaged;
         }
+        existing->segments = used;
         segmentCount = used;
         segmentPosition = opts.segmentSize; // The next blob needs a new one.
         // Nothing names these blobs, so those behind a damaged one can go.
@@ -857,9 +844,23 @@ struct RawStoreWriter::Impl {
         return file && indexDefect(storages::common::hexDecode16(name), file->data()).empty();
     }
 
-    /// Whether every .idx file the client would read is still the one takeStore() read.
+    /// Whether no client has used the store since takeStore(). To a client the new segments are
+    /// free space, and it writes a blob before the journal entry for it, so the .idx files alone
+    /// do not tell.
     bool storeIsUnchanged() const {
+        // The client makes this file when it opens a store, and leaves it there.
         std::error_code ec;
+        if (std::filesystem::exists(whiteout::common::utf8_to_path(storeDir + "/data/shmem"), ec) ||
+            ec)
+            return false;
+        // Before it writes to a segment, it writes its headers there.
+        for (u32 number = existing->segments; number < segmentCount; ++number) {
+            auto file = whiteout::common::open_ifstream(segmentPath(number), std::ios::binary);
+            std::array<char, kSegmentReserved> reserved{};
+            if (!file.read(reserved.data(), reserved.size()) ||
+                std::any_of(reserved.begin(), reserved.end(), [](char byte) { return byte != 0; }))
+                return false;
+        }
         auto const files = sortLocalDataFiles(listData(ec));
         if (ec)
             return false;
@@ -909,8 +910,7 @@ struct RawStoreWriter::Impl {
     bool finishAppend(std::span<const u8> buildInfo) {
         if (!storeIsUnchanged()) {
             state = State::Broken;
-            return fail(RawStoreError::WriteFailed,
-                        "a client has changed the store since append()");
+            return fail(RawStoreError::WriteFailed, "a client has used the store since append()");
         }
         if (!flushFolders() || !writeNextIdxFiles() || !flushFolders())
             return false;

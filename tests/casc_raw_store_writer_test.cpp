@@ -1778,6 +1778,18 @@ TEST_CASE("RawStoreWriter::append reads the client's journal", "[casc][raw_store
         plant(known, {slotOf(Removed, known.key), slotOf(Complete, known.key, start, 100)});
         checkHeld(known);
     }
+    SECTION("a blob with room, and nothing of it there") {
+        // The client lists the room, then an empty record at position 0.
+        auto const path = store.idx(idxBucketOf(known.key));
+        auto records = readIdx(path).records;
+        auto nothing = place;
+        nothing.archive = nothing.offset = nothing.size = 0;
+        records.push_back(nothing);
+        writeAll(path, makeLocalIdx(idxBucketOf(known.key), records));
+        checkBlocked(known);
+        plant(known, {slotOf(Present, known.key, place.position(), place.size)});
+        checkHeld(known);
+    }
     SECTION("a blob whose records say it is held in part") {
         auto const path = store.idx(idxBucketOf(known.key));
         auto records = readIdx(path).records;
@@ -1900,6 +1912,43 @@ TEST_CASE("RawStoreWriter::append notices a client that ran in between", "[casc]
 
     store.appendAndFinish();
     CHECK(store.append().hasBlob(theirs.key));
+}
+
+TEST_CASE("RawStoreWriter::append notices a client that was cut off", "[casc][raw_store]") {
+    // A client writes its data first and the journal after it. To it, the new data files are free
+    // space.
+    Update const store("cut_off");
+    u32 const next = segmentCount(store.dir);
+    auto writer = store.append();
+    addAll(writer, store.added);
+    REQUIRE(writer.addConfig(store.second.buildKey, store.second.build));
+    REQUIRE(segmentCount(store.dir) > next + 1);
+    auto const overwrite = [&](u32 segment, size_t at) {
+        std::fstream file(segmentFile(store.dir, segment),
+                          std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(std::streamoff(at));
+        file.put('Z');
+        REQUIRE(file.good());
+    };
+    auto const checkNoticed = [&] {
+        checkRefused(writer, writer.finish(store.second.buildInfo), RawStoreError::WriteFailed);
+        CHECK((readAll(store.dir.path / ".build.info") == store.first.buildInfo));
+        for (u32 bucket = 0; bucket < 16; ++bucket)
+            CHECK(store.idx(bucket).filename() == localIdxName(bucket, 1));
+    };
+
+    SECTION("it made its shmem") {
+        store.write("SC2Data/data/shmem", noise(100, 1));
+        checkNoticed();
+        store.appendAndFinish();
+        store.checkComplete(store.before);
+    }
+    SECTION("it wrote its headers into a new data file") {
+        u32 const segment = GENERATE_COPY(next, next + 1);
+        overwrite(segment, 100);
+        checkNoticed();
+        store.checkRefusal(RawAppendError::Damaged);
+    }
 }
 
 #ifdef _WIN32
