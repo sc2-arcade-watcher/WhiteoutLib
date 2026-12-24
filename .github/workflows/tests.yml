@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# The C++ test suite on a fresh clone, without Corpus/.
+#
+# The job fails if a test that needs a data file fails for the lack of it. Other failures are
+# listed in the job summary, by whether they are known, but do not fail the job.
+
+name: tests
+
+on:
+  push:
+    branches: ['ci-**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-14]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive # externals/zlib-ng
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-14 libcurl4-openssl-dev
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build-tests -DCMAKE_BUILD_TYPE=Release \
+            -DWHITEOUT_BUILD_TESTS=ON \
+            -DWHITEOUT_ENABLE_CASC=ON \
+            -DWHITEOUT_ENABLE_MPQ=ON \
+            -DWHITEOUT_ENABLE_DATABASE=ON \
+            -DWHITEOUT_WEM_EDIT=ON \
+            -DWHITEOUT_WARNINGS_AS_ERRORS=OFF
+
+      - name: Build
+        run: cmake --build build-tests --config Release --parallel 4
+
+      - name: Test
+        shell: bash
+        run: |
+          test ! -e Corpus
+          ctest --test-dir build-tests -C Release -j 4 --timeout 300 \
+            --output-on-failure --output-junit junit.xml > ctest.log 2>&1 || true
+          tail -n 60 ctest.log
+          test -s build-tests/junit.xml
+
+      - name: Check
+        shell: bash
+        run: python .github/workflows/check_tests.py build-tests/junit.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tests-${{ matrix.os }}
+          path: |
+            ctest.log
+            build-tests/junit.xml
