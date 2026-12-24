@@ -6,7 +6,6 @@
 #include "../../common/unicode_path.h"
 #include "../common/byte_order.h"
 #include "../common/hex.h"
-#include "../common/jenkins.h"
 #include "../common/mapped_file.h"
 #include "../common/md5.h"
 #include "codec/blte.h"
@@ -14,11 +13,10 @@
 #include "storage/store_checks.h"
 #include "storage/writer.h"
 #include "tables/config.h"
-#include "tables/index.h"
+#include "tables/local_idx.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +26,7 @@
 #include <set>
 #include <span>
 #include <tuple>
+#include <utility>
 
 namespace whiteout::storages::casc {
 
@@ -44,21 +43,6 @@ namespace {
 using Key = std::array<u8, kEKeySize>;
 using Kind = StoreProblemKind;
 
-constexpr u32 kNumBuckets = 16;
-
-// The .idx layout the client writes: a header, 18-byte records, and from the next 4 KiB boundary
-// a journal of 512-byte pages with 21 slots each.
-constexpr size_t kIdxEntries = 0x28;
-constexpr size_t kIdxRecord = 18;
-constexpr size_t kIdxKey = 9;
-constexpr size_t kIdxStem = 10; ///< Bucket and generation in hex, in front of ".idx".
-constexpr size_t kJournalAlign = 0x1000;
-constexpr size_t kJournalMinSize = 0x7800;
-constexpr size_t kJournalPage = 512;
-constexpr size_t kJournalSlot = 24;
-constexpr size_t kJournalSlotsPerPage = 21;
-constexpr size_t kIdxFileAlign = 0x10000;
-
 /// Larger files of these kinds are not read; the client's are far smaller.
 constexpr u64 kMaxIdxSize = 16 << 20;
 constexpr u64 kMaxTextSize = 16 << 20;
@@ -72,26 +56,10 @@ constexpr size_t kChunkEntry = 24;
 constexpr size_t kChunkHash = 8;
 constexpr u32 kMaxChunks = 0xFFFFFF;
 
-/// One .idx record.
-struct Record {
-    u32 archive = 0;
-    u32 offset = 0;
-    u32 size = 0;
-    std::array<u8, kIdxKey> key{};
-
-    u64 end() const {
-        return u64{offset} + size;
-    }
-};
+using Record = LocalIdxRecord;
 
 std::string describe(const Record& record) {
     return hexEncode(record.key.data(), record.key.size()) + " at " + std::to_string(record.offset);
-}
-
-u32 hashLittle(std::span<const u8> data, u32 pc = 0) {
-    u32 pb = 0;
-    storages::common::jenkinsHashlittle2(data.data(), data.size(), pc, pb);
-    return pc;
 }
 
 struct Verifier {
@@ -99,6 +67,7 @@ struct Verifier {
     fs::path root;
     StoreVerifyReport report{};
 
+    LocalDataFiles files{};
     std::vector<Record> records{};
     u64 done = 0;
     u64 total = 0;
@@ -106,6 +75,10 @@ struct Verifier {
     std::ifstream segment{};
     std::string segmentName{}; ///< Relative to root.
     std::vector<u8> buffer{};
+
+    std::set<std::array<u8, kLocalIdxKeySize>> empty{}; ///< Keys with a record of size 0.
+    std::vector<std::pair<u64, u64>> present{}; ///< What is there of a blob, in its segment.
+    bool isPartial = false;                     ///< That is not all of it.
 
     void problem(Kind kind, const std::string& file, std::string text) {
         if (report.problems.size() < opts.maxProblems)
@@ -220,116 +193,34 @@ struct Verifier {
 
     void checkIndexFiles() {
         auto const folder = opts.dataFolder + "/data";
-        // Names are sorted, so the last of a bucket is its newest generation.
-        std::array<std::string, kNumBuckets> newest;
-        std::array<std::string, kNumBuckets> temporary; // Named ._idx.
-        for (auto const& file : list(folder)) {
-            std::array<u8, 5> id{}; // Bucket, then generation.
-            auto const type = file.substr(std::min(file.size(), kIdxStem));
-            if ((type == ".idx" || type == "._idx") &&
-                storages::common::hexDecode(file.substr(0, kIdxStem), id.data(), id.size()) &&
-                id[0] < kNumBuckets)
-                (type == ".idx" ? newest : temporary)[id[0]] = file;
-            if (file == "CASCRepair.mrk")
-                problem(Kind::RepairMarker, folder + "/" + file,
-                        "the client marked the store as damaged");
-        }
-        // The client deletes an older one, but does not open a store with one of these.
-        for (u32 bucket = 0; bucket < kNumBuckets; ++bucket) {
-            auto const& file = temporary[bucket];
-            if (!file.empty() && file.substr(0, kIdxStem) >= newest[bucket].substr(0, kIdxStem))
-                problem(Kind::UnfinishedIdx, folder + "/" + file,
+        if (!files.repairMarker.empty())
+            problem(Kind::RepairMarker, folder + "/" + files.repairMarker,
+                    "the client marked the store as damaged");
+        for (u32 bucket = 0; bucket < kLocalIdxBuckets; ++bucket) {
+            if (files.blocksClient(bucket))
+                problem(Kind::UnfinishedIdx, folder + "/" + files.temporary[bucket],
                         "a temporary file that is not older than the bucket's .idx file");
         }
-        for (u32 bucket = 0; bucket < kNumBuckets; ++bucket) {
-            if (newest[bucket].empty()) {
+        for (u32 bucket = 0; bucket < kLocalIdxBuckets; ++bucket) {
+            if (files.newest[bucket].empty()) {
                 char text[40];
                 std::snprintf(text, sizeof(text), "bucket %02x has no .idx file", bucket);
                 problem(Kind::BucketMissing, folder, text);
                 continue;
             }
-            checkIdx(folder + "/" + newest[bucket], bucket);
+            checkIdx(folder + "/" + files.newest[bucket], bucket);
         }
     }
 
     void checkIdx(const std::string& name, u32 bucket) {
         ++report.idxFiles;
-        auto const bytes = readWhole(name, kMaxIdxSize);
-        std::span<const u8> const file(bytes);
-        if (file.size() < kIdxEntries)
-            return problem(Kind::IdxDamaged, name, "the file is shorter than its header");
-
-        // Version 7, this bucket, no extra byte, 4 size bytes, 5 offset bytes, 9 key bytes and 30
-        // offset bits.
-        std::array<u8, 8> const fields = {7, 0, static_cast<u8>(bucket), 0, 4, 5, kIdxKey, 30};
-        if (readLE32(file.data()) != 16 ||
-            readLE32(file.data() + 4) != hashLittle(file.subspan(8, 16)))
-            return problem(Kind::IdxDamaged, name, "the header does not match its hash");
-        if (std::memcmp(file.data() + 8, fields.data(), fields.size()) != 0)
-            return problem(Kind::IdxDamaged, name, "the header is not that of this bucket");
-
-        size_t const length = readLE32(file.data() + 0x20);
-        if (length % kIdxRecord != 0 || length > file.size() - kIdxEntries)
-            return problem(Kind::IdxDamaged, name, "the entries have an impossible length");
-        auto const entries = file.subspan(kIdxEntries, length);
-        u32 pc = 0;
-        u32 pb = 0;
-        for (size_t at = 0; at < length; at += kIdxRecord)
-            storages::common::jenkinsHashlittle2(entries.data() + at, kIdxRecord, pc, pb);
-        if (readLE32(file.data() + 0x24) != pc)
-            return problem(Kind::IdxDamaged, name, "the entries do not match their hash");
-
-        bool sorted = true;
-        for (size_t at = 0; at < length; at += kIdxRecord) {
-            const u8* p = entries.data() + at;
-            Record record;
-            std::copy_n(p, kIdxKey, record.key.begin());
-            u64 const position = (u64{p[9]} << 32) | readBE32(p + 10);
-            record.archive = static_cast<u32>(position >> 30);
-            record.offset = static_cast<u32>(position & 0x3FFFFFFF);
-            record.size = readLE32(p + 14);
-            if (at != 0 && std::memcmp(p - kIdxRecord, p, kIdxKey) > 0)
-                sorted = false;
-
-            // The client files its own headers at the start of a segment one bucket further.
-            bool const reserved =
-                record.offset < kSegmentReserved && record.size == kArchiveEntryHeaderSize;
-            u32 const expected = (idxBucketOf(record.key) + (reserved ? 1 : 0)) % kNumBuckets;
-            if (expected != bucket)
-                problem(Kind::WrongBucket, name, describe(record) + " belongs in another bucket");
-            records.push_back(record);
+        auto const idx = parseLocalIdx(readWhole(name, kMaxIdxSize), bucket);
+        for (auto const& [kind, text] : idx.problems)
+            problem(kind, name, text);
+        report.journalSlots += idx.slots.size();
+        for (auto const& record : idx.records)
             total += record.size;
-        }
-        if (!sorted)
-            problem(Kind::IdxLayout, name, "the records are not sorted by key");
-
-        size_t const end = kIdxEntries + length;
-        size_t const journal = (end + kJournalAlign - 1) / kJournalAlign * kJournalAlign;
-        if (file.size() % kIdxFileAlign != 0 || file.size() < journal + kJournalMinSize)
-            return problem(Kind::IdxLayout, name, "the file has no room for the journal");
-        if (std::any_of(file.begin() + end, file.begin() + journal, [](u8 b) { return b != 0; }))
-            problem(Kind::IdxLayout, name, "the bytes before the journal are not zero");
-        checkJournal(name, file.subspan(journal));
-    }
-
-    /// Slot by slot up to the first unused one.
-    void checkJournal(const std::string& name, std::span<const u8> journal) {
-        for (size_t page = 0; page < journal.size(); page += kJournalPage) {
-            for (size_t slot = 0; slot < kJournalSlotsPerPage; ++slot) {
-                size_t const at = page + slot * kJournalSlot;
-                if (at + kJournalSlot > journal.size())
-                    return;
-                u32 const hash = readLE32(journal.data() + at);
-                if (hash == 0)
-                    return;
-                if (hash != (hashLittle(journal.subspan(at + 4, 19)) | 0x80000000))
-                    problem(Kind::Journal, name,
-                            "slot " + std::to_string(slot) + " of page " +
-                                std::to_string(page / kJournalPage) + " does not match its hash");
-                else
-                    ++report.journalSlots;
-            }
-        }
+        records.insert(records.end(), idx.records.begin(), idx.records.end());
     }
 
     // ---- Blobs ----
@@ -377,12 +268,7 @@ struct Verifier {
 
         u32 last = 0;
         std::map<u32, u64> sizes;
-        for (auto const& file : list(opts.dataFolder + "/data")) {
-            u32 number = 0;
-            auto const* const end = file.data() + file.size();
-            if (file.size() != 8 || !file.starts_with("data.") ||
-                std::from_chars(file.data() + 5, end, number).ptr != end)
-                continue;
+        for (auto const& [number, file] : files.segments) {
             std::error_code ec;
             u64 const size = fs::file_size(pathOf(opts.dataFolder + "/data/" + file), ec);
             sizes[number] = ec ? 0 : size;
@@ -401,18 +287,22 @@ struct Verifier {
     }
 
     std::string segmentPath(u32 archive) const {
-        char leaf[16];
-        std::snprintf(leaf, sizeof(leaf), "data.%03u", archive);
-        return opts.dataFolder + "/data/" + leaf;
+        return opts.dataFolder + "/data/" + localSegmentName(archive);
     }
 
     void checkBlobs() {
+        report.records = records.size();
+        // Of a blob it has only made room for, the client lists the room and an empty record.
+        std::erase_if(records, [this](const Record& record) {
+            if (record.size == 0)
+                empty.insert(record.key);
+            return record.size == 0;
+        });
         std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) {
             // The longest record of a position first.
             return std::tie(a.archive, a.offset, b.size, a.key) <
                    std::tie(b.archive, b.offset, a.size, b.key);
         });
-        report.records = records.size();
 
         size_t first = 0;
         while (first < records.size() && proceed()) {
@@ -460,21 +350,51 @@ struct Verifier {
                     problem(Kind::OutOfSegment, segmentName,
                             describe(record) + " ends past the end of the file");
             }
-            if (blob.end() > fileSize)
+            findPresent(blob, inside);
+            if (!isPartial && blob.end() > fileSize)
                 problem(Kind::OutOfSegment, segmentName,
                         describe(blob) + " ends past the end of the file");
             else
-                checkBlob(archive, blob, inside);
+                checkBlob(archive, blob);
             for (; i < next; ++i)
                 done += all[i].size;
         }
     }
 
-    void checkBlob(u32 archive, const Record& record, std::span<const Record> inside) {
+    /// Set present and isPartial for a blob. If it has further records, only they say what is
+    /// there.
+    void findPresent(const Record& blob, std::span<const Record> inside) {
+        present.clear();
+        for (auto const& record : inside) {
+            if (record.key != blob.key)
+                continue;
+            // In order of their offset, and those that touch or overlap are one.
+            if (!present.empty() && record.offset <= present.back().second)
+                present.back().second = std::max(present.back().second, record.end());
+            else
+                present.emplace_back(record.offset, record.end());
+        }
+        if (present.empty() && !empty.contains(blob.key))
+            present.emplace_back(blob.offset, blob.end());
+        isPartial = !holds(blob.offset, blob.end());
+    }
+
+    /// Whether the store has these bytes of the blob findPresent() was called for.
+    bool holds(u64 from, u64 to) const {
+        return std::any_of(present.begin(), present.end(), [&](auto const& part) {
+            return from >= part.first && to <= part.second;
+        });
+    }
+
+    void checkBlob(u32 archive, const Record& record) {
         std::array<u8, kArchiveEntryHeaderSize> header{};
         if (record.size < header.size())
             return problem(Kind::RecordMismatch, segmentName,
                            describe(record) + " is smaller than a local header");
+        if (!holds(record.offset, u64{record.offset} + header.size())) {
+            ++report.partialBlobs;
+            return;
+        }
         if (!read(record.offset, header))
             return problem(Kind::Unreadable, segmentName, "cannot read the file");
 
@@ -490,44 +410,26 @@ struct Verifier {
             return problem(Kind::RecordMismatch, segmentName,
                            describe(record) + ": the local header has another key or size");
 
-        // A shorter record at the same position marks a blob held in part: then only what a
-        // record covers is there to check.
-        u64 prefix = record.size;
-        for (auto const& other : inside) {
-            if (other.offset == record.offset && other.key == record.key)
-                prefix = std::min<u64>(prefix, other.size);
-        }
-        bool const partial = prefix < record.size;
-        auto held = [&](u64 from, u64 to) {
-            if (!partial || to <= record.offset + prefix)
-                return true;
-            return std::any_of(inside.begin(), inside.end(), [&](const Record& other) {
-                return other.offset > record.offset && other.key == record.key &&
-                       from >= other.offset && to <= other.end();
-            });
-        };
-
         if (record.size == header.size()) {
             // The client's own headers at the start of a segment hold nothing.
             if (record.offset >= kSegmentReserved)
                 problem(Kind::RecordMismatch, segmentName, describe(record) + " holds no data");
             return;
         }
-        checkContent(record, eKey, partial, held);
+        checkContent(record, eKey);
     }
 
-    template <typename Held>
-    void checkContent(const Record& record, const Key& eKey, bool partial, const Held& held) {
+    void checkContent(const Record& record, const Key& eKey) {
         u64 const start = u64{record.offset} + kArchiveEntryHeaderSize;
         u64 const size = record.size - kArchiveEntryHeaderSize;
         auto damaged = [&](const std::string& why) {
             problem(Kind::DamagedBlob, segmentName, describe(record) + ": " + why);
         };
         auto unreadable = [&] { problem(Kind::Unreadable, segmentName, "cannot read the file"); };
-        u64& count = partial ? report.partialBlobs : report.blobs;
+        u64& count = isPartial ? report.partialBlobs : report.blobs;
 
         std::array<u8, kBlteHeader> head{};
-        if (!held(start, start + std::min<u64>(size, head.size()))) {
+        if (!holds(start, start + std::min<u64>(size, head.size()))) {
             ++report.partialBlobs;
             return;
         }
@@ -546,7 +448,7 @@ struct Verifier {
 
         u32 const headerSize = readBE32(head.data() + 4);
         if (headerSize == 0) { // No chunk table: the EKey covers the whole blob.
-            if (held(start, start + size)) {
+            if (holds(start, start + size)) {
                 auto const hash = hashRange(start, size);
                 if (!hash)
                     return;
@@ -561,7 +463,7 @@ struct Verifier {
             (headerSize - kChunkTable) % kChunkEntry != 0 ||
             (headerSize - kChunkTable) / kChunkEntry > kMaxChunks)
             return damaged("the chunk table has an impossible size");
-        if (!held(start, start + headerSize)) {
+        if (!holds(start, start + headerSize)) {
             ++report.partialBlobs;
             return;
         }
@@ -583,7 +485,7 @@ struct Verifier {
         u64 position = start + headerSize;
         for (size_t i = 0; i < frames.size(); ++i) {
             u64 const chunk = frames[i].compressedSize;
-            if (held(position, position + chunk)) {
+            if (holds(position, position + chunk)) {
                 auto const hash = hashRange(position, chunk);
                 if (!hash)
                     return;
@@ -607,6 +509,7 @@ StoreVerifyReport verifyStore(const std::string& root, const StoreVerifyOptions&
         return std::move(verifier.report);
     }
     verifier.checkMetadata();
+    verifier.files = sortLocalDataFiles(verifier.list(opts.dataFolder + "/data"));
     verifier.checkIndexFiles();
     verifier.checkSegments();
     verifier.checkBlobs();
