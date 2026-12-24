@@ -26,6 +26,7 @@
 #include <set>
 #include <span>
 #include <tuple>
+#include <utility>
 
 namespace whiteout::storages::casc {
 
@@ -74,6 +75,10 @@ struct Verifier {
     std::ifstream segment{};
     std::string segmentName{}; ///< Relative to root.
     std::vector<u8> buffer{};
+
+    std::set<std::array<u8, kLocalIdxKeySize>> empty{}; ///< Keys with a record of size 0.
+    std::vector<std::pair<u64, u64>> present{}; ///< What is there of a blob, in its segment.
+    bool isPartial = false;                     ///< That is not all of it.
 
     void problem(Kind kind, const std::string& file, std::string text) {
         if (report.problems.size() < opts.maxProblems)
@@ -286,12 +291,18 @@ struct Verifier {
     }
 
     void checkBlobs() {
+        report.records = records.size();
+        // Of a blob it has only made room for, the client lists the room and an empty record.
+        std::erase_if(records, [this](const Record& record) {
+            if (record.size == 0)
+                empty.insert(record.key);
+            return record.size == 0;
+        });
         std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) {
             // The longest record of a position first.
             return std::tie(a.archive, a.offset, b.size, a.key) <
                    std::tie(b.archive, b.offset, a.size, b.key);
         });
-        report.records = records.size();
 
         size_t first = 0;
         while (first < records.size() && proceed()) {
@@ -339,21 +350,51 @@ struct Verifier {
                     problem(Kind::OutOfSegment, segmentName,
                             describe(record) + " ends past the end of the file");
             }
-            if (blob.end() > fileSize)
+            findPresent(blob, inside);
+            if (!isPartial && blob.end() > fileSize)
                 problem(Kind::OutOfSegment, segmentName,
                         describe(blob) + " ends past the end of the file");
             else
-                checkBlob(archive, blob, inside);
+                checkBlob(archive, blob);
             for (; i < next; ++i)
                 done += all[i].size;
         }
     }
 
-    void checkBlob(u32 archive, const Record& record, std::span<const Record> inside) {
+    /// Set present and isPartial for a blob. If it has further records, only they say what is
+    /// there.
+    void findPresent(const Record& blob, std::span<const Record> inside) {
+        present.clear();
+        for (auto const& record : inside) {
+            if (record.key != blob.key)
+                continue;
+            // In order of their offset, and those that touch or overlap are one.
+            if (!present.empty() && record.offset <= present.back().second)
+                present.back().second = std::max(present.back().second, record.end());
+            else
+                present.emplace_back(record.offset, record.end());
+        }
+        if (present.empty() && !empty.contains(blob.key))
+            present.emplace_back(blob.offset, blob.end());
+        isPartial = !holds(blob.offset, blob.end());
+    }
+
+    /// Whether the store has these bytes of the blob findPresent() was called for.
+    bool holds(u64 from, u64 to) const {
+        return std::any_of(present.begin(), present.end(), [&](auto const& part) {
+            return from >= part.first && to <= part.second;
+        });
+    }
+
+    void checkBlob(u32 archive, const Record& record) {
         std::array<u8, kArchiveEntryHeaderSize> header{};
         if (record.size < header.size())
             return problem(Kind::RecordMismatch, segmentName,
                            describe(record) + " is smaller than a local header");
+        if (!holds(record.offset, u64{record.offset} + header.size())) {
+            ++report.partialBlobs;
+            return;
+        }
         if (!read(record.offset, header))
             return problem(Kind::Unreadable, segmentName, "cannot read the file");
 
@@ -369,44 +410,26 @@ struct Verifier {
             return problem(Kind::RecordMismatch, segmentName,
                            describe(record) + ": the local header has another key or size");
 
-        // A shorter record at the same position marks a blob held in part: then only what a
-        // record covers is there to check.
-        u64 prefix = record.size;
-        for (auto const& other : inside) {
-            if (other.offset == record.offset && other.key == record.key)
-                prefix = std::min<u64>(prefix, other.size);
-        }
-        bool const partial = prefix < record.size;
-        auto held = [&](u64 from, u64 to) {
-            if (!partial || to <= record.offset + prefix)
-                return true;
-            return std::any_of(inside.begin(), inside.end(), [&](const Record& other) {
-                return other.offset > record.offset && other.key == record.key &&
-                       from >= other.offset && to <= other.end();
-            });
-        };
-
         if (record.size == header.size()) {
             // The client's own headers at the start of a segment hold nothing.
             if (record.offset >= kSegmentReserved)
                 problem(Kind::RecordMismatch, segmentName, describe(record) + " holds no data");
             return;
         }
-        checkContent(record, eKey, partial, held);
+        checkContent(record, eKey);
     }
 
-    template <typename Held>
-    void checkContent(const Record& record, const Key& eKey, bool partial, const Held& held) {
+    void checkContent(const Record& record, const Key& eKey) {
         u64 const start = u64{record.offset} + kArchiveEntryHeaderSize;
         u64 const size = record.size - kArchiveEntryHeaderSize;
         auto damaged = [&](const std::string& why) {
             problem(Kind::DamagedBlob, segmentName, describe(record) + ": " + why);
         };
         auto unreadable = [&] { problem(Kind::Unreadable, segmentName, "cannot read the file"); };
-        u64& count = partial ? report.partialBlobs : report.blobs;
+        u64& count = isPartial ? report.partialBlobs : report.blobs;
 
         std::array<u8, kBlteHeader> head{};
-        if (!held(start, start + std::min<u64>(size, head.size()))) {
+        if (!holds(start, start + std::min<u64>(size, head.size()))) {
             ++report.partialBlobs;
             return;
         }
@@ -425,7 +448,7 @@ struct Verifier {
 
         u32 const headerSize = readBE32(head.data() + 4);
         if (headerSize == 0) { // No chunk table: the EKey covers the whole blob.
-            if (held(start, start + size)) {
+            if (holds(start, start + size)) {
                 auto const hash = hashRange(start, size);
                 if (!hash)
                     return;
@@ -440,7 +463,7 @@ struct Verifier {
             (headerSize - kChunkTable) % kChunkEntry != 0 ||
             (headerSize - kChunkTable) / kChunkEntry > kMaxChunks)
             return damaged("the chunk table has an impossible size");
-        if (!held(start, start + headerSize)) {
+        if (!holds(start, start + headerSize)) {
             ++report.partialBlobs;
             return;
         }
@@ -462,7 +485,7 @@ struct Verifier {
         u64 position = start + headerSize;
         for (size_t i = 0; i < frames.size(); ++i) {
             u64 const chunk = frames[i].compressedSize;
-            if (held(position, position + chunk)) {
+            if (holds(position, position + chunk)) {
                 auto const hash = hashRange(position, chunk);
                 if (!hash)
                     return;
