@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -49,6 +51,7 @@ constexpr u32 kNumBuckets = 16;
 constexpr size_t kIdxEntries = 0x28;
 constexpr size_t kIdxRecord = 18;
 constexpr size_t kIdxKey = 9;
+constexpr size_t kIdxStem = 10; ///< Bucket and generation in hex, in front of ".idx".
 constexpr size_t kJournalAlign = 0x1000;
 constexpr size_t kJournalMinSize = 0x7800;
 constexpr size_t kJournalPage = 512;
@@ -219,12 +222,24 @@ struct Verifier {
         auto const folder = opts.dataFolder + "/data";
         // Names are sorted, so the last of a bucket is its newest generation.
         std::array<std::string, kNumBuckets> newest;
+        std::array<std::string, kNumBuckets> temporary; // Named ._idx.
         for (auto const& file : list(folder)) {
             std::array<u8, 5> id{}; // Bucket, then generation.
-            if (file.size() == 14 && file.ends_with(".idx") &&
-                storages::common::hexDecode(file.substr(0, 10), id.data(), id.size()) &&
+            auto const type = file.substr(std::min(file.size(), kIdxStem));
+            if ((type == ".idx" || type == "._idx") &&
+                storages::common::hexDecode(file.substr(0, kIdxStem), id.data(), id.size()) &&
                 id[0] < kNumBuckets)
-                newest[id[0]] = file;
+                (type == ".idx" ? newest : temporary)[id[0]] = file;
+            if (file == "CASCRepair.mrk")
+                problem(Kind::RepairMarker, folder + "/" + file,
+                        "the client marked the store as damaged");
+        }
+        // The client deletes an older one, but does not open a store with one of these.
+        for (u32 bucket = 0; bucket < kNumBuckets; ++bucket) {
+            auto const& file = temporary[bucket];
+            if (!file.empty() && file.substr(0, kIdxStem) >= newest[bucket].substr(0, kIdxStem))
+                problem(Kind::UnfinishedIdx, folder + "/" + file,
+                        "a temporary file that is not older than the bucket's .idx file");
         }
         for (u32 bucket = 0; bucket < kNumBuckets; ++bucket) {
             if (newest[bucket].empty()) {
@@ -353,6 +368,44 @@ struct Verifier {
         return hasher.finalize();
     }
 
+    /// At start the client reads the headers in front of every data file up to the last one that
+    /// is not empty. Files that records point at are left to checkSegment().
+    void checkSegments() {
+        std::set<u32> used;
+        for (auto const& record : records)
+            used.insert(record.archive);
+
+        u32 last = 0;
+        std::map<u32, u64> sizes;
+        for (auto const& file : list(opts.dataFolder + "/data")) {
+            u32 number = 0;
+            auto const* const end = file.data() + file.size();
+            if (file.size() != 8 || !file.starts_with("data.") ||
+                std::from_chars(file.data() + 5, end, number).ptr != end)
+                continue;
+            std::error_code ec;
+            u64 const size = fs::file_size(pathOf(opts.dataFolder + "/data/" + file), ec);
+            sizes[number] = ec ? 0 : size;
+            if (sizes[number] > 0)
+                last = std::max(last, number);
+        }
+        for (u32 number = 0; number < last; ++number) {
+            auto const found = sizes.find(number);
+            if (used.contains(number) ||
+                (found != sizes.end() && found->second >= kSegmentReserved))
+                continue;
+            problem(Kind::SegmentMissing, segmentPath(number),
+                    found == sizes.end() ? "the data file is missing, but later ones are there"
+                                         : "the data file is too short for the client's headers");
+        }
+    }
+
+    std::string segmentPath(u32 archive) const {
+        char leaf[16];
+        std::snprintf(leaf, sizeof(leaf), "data.%03u", archive);
+        return opts.dataFolder + "/data/" + leaf;
+    }
+
     void checkBlobs() {
         std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) {
             // The longest record of a position first.
@@ -374,9 +427,7 @@ struct Verifier {
 
     /// The records of one data file, in order.
     void checkSegment(u32 archive, std::span<const Record> all) {
-        char leaf[16];
-        std::snprintf(leaf, sizeof(leaf), "data.%03u", archive);
-        segmentName = opts.dataFolder + "/data/" + leaf;
+        segmentName = segmentPath(archive);
         std::error_code ec;
         u64 const fileSize = fs::file_size(pathOf(segmentName), ec);
         segment.close();
@@ -557,6 +608,7 @@ StoreVerifyReport verifyStore(const std::string& root, const StoreVerifyOptions&
     }
     verifier.checkMetadata();
     verifier.checkIndexFiles();
+    verifier.checkSegments();
     verifier.checkBlobs();
     // The final sample, so that done reaches total.
     if (!verifier.report.cancelled && opts.progress)
