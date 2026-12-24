@@ -682,6 +682,52 @@ TEST_CASE("verifyStore accepts what a client's store holds", "[casc][store_verif
         flip(segment, found.offset() + chunks + 250); // Third.
         checkReports(store, Kind::DamagedBlob, found.segment());
     }
+    SECTION("a blob with room, and nothing of it there") {
+        // The client lists the room, then an empty record at position 0.
+        auto const found = find(store, store.blobs[0]);
+        auto nothing = found.record;
+        nothing.position = 0;
+        nothing.size = 0;
+        addRecord(store.idx(found.bucket), nothing);
+        auto const segment = store.data(found.segment());
+        for (size_t const at : {size_t(0), size_t(17), size_t(25), size_t(40), size_t(200)})
+            flip(segment, found.offset() + at); // Local header, chunk table and chunks.
+        auto const report = store.verify();
+        INFO(listing(report));
+        CHECK(report.ok());
+        CHECK(report.partialBlobs == 1);
+        CHECK(report.blobs == store.blobs.size() - 2);
+        CHECK(report.records == store.blobs.size() + 1);
+    }
+    SECTION("a blob of which only a middle part is there") {
+        auto const found = find(store, store.blobs[0]);
+        auto inner = found.record;
+        inner.position += 30 + 12 + 4 * 24 + 100;
+        inner.size = 100;
+        addRecord(store.idx(found.bucket), inner);
+        flip(store.data(found.segment()), found.offset() + 30 + 12 + 4 * 24 + 50);
+        auto const report = store.verify();
+        INFO(listing(report));
+        CHECK(report.ok());
+        CHECK(report.partialBlobs == 1);
+    }
+    SECTION("a blob in two parts that make it whole") {
+        auto const found = find(store, store.blobs[0]);
+        auto part = found.record;
+        part.size = 30 + 12 + 4 * 24 + 150; // Within the second chunk.
+        addRecord(store.idx(found.bucket), part);
+        part.position += part.size;
+        part.size = found.record.size - part.size;
+        addRecord(store.idx(found.bucket), part);
+        auto const report = store.verify();
+        INFO(listing(report));
+        CHECK(report.ok());
+        CHECK(report.partialBlobs == 0);
+        CHECK(report.blobs == store.blobs.size() - 1);
+
+        flip(store.data(found.segment()), found.offset() + 30 + 12 + 4 * 24 + 150);
+        checkReports(store, Kind::DamagedBlob, found.segment());
+    }
     SECTION("the client's header at the start of a segment") {
         Key key = store.blobs[0].key;
         key[0] ^= 0x5A;
