@@ -514,6 +514,75 @@ TEST_CASE("verifyStore reads the newest generation of a bucket", "[casc][store_v
     checkReports(store, Kind::IdxDamaged, "0300000002.idx");
 }
 
+TEST_CASE("verifyStore reports a temporary .idx file the client stops at", "[casc][store_verify]") {
+    Store const store("temporary_idx");
+    fs::copy_file(store.idx(3), store.idx(3, 2));
+    auto const bytes = readAll(store.idx(3));
+
+    SECTION("newer than the bucket's .idx") {
+        writeAll(store.data("0300000003._idx"), bytes);
+        checkReports(store, Kind::UnfinishedIdx, "0300000003._idx");
+    }
+    SECTION("as new as the bucket's .idx") {
+        writeAll(store.data("0300000002._idx"), bytes);
+        checkReports(store, Kind::UnfinishedIdx, "0300000002._idx");
+    }
+    SECTION("older, which the client deletes") {
+        writeAll(store.data("0300000001._idx"), bytes);
+        checkPasses(store);
+    }
+    SECTION("names the client ignores") {
+        writeAll(store.data("0300000003.idx.tmp"), bytes);
+        writeAll(store.data("1000000003._idx"), bytes);
+        writeAll(store.data("03000003._idx"), bytes);
+        checkPasses(store);
+    }
+}
+
+TEST_CASE("verifyStore reports gaps in the data files", "[casc][store_verify]") {
+    Store const store("gaps");
+    u32 used = 0;
+    auto segment = [&](u32 number) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "data.%03u", number);
+        return store.data(name);
+    };
+    while (fs::exists(segment(used)))
+        ++used;
+    auto const leaf = segment(used).filename().string();
+
+    SECTION("a missing one") {
+        writeAll(segment(used + 1), Bytes(480));
+        checkReports(store, Kind::SegmentMissing, leaf);
+        CHECK(store.verify().problems.size() == 1);
+    }
+    SECTION("an empty one") {
+        writeAll(segment(used), {});
+        writeAll(segment(used + 1), Bytes(480));
+        checkReports(store, Kind::SegmentMissing, leaf);
+    }
+    SECTION("one too short for the headers") {
+        writeAll(segment(used), Bytes(479));
+        writeAll(segment(used + 1), Bytes(1));
+        checkReports(store, Kind::SegmentMissing, leaf);
+    }
+    SECTION("no gap: a file no record points at") {
+        writeAll(segment(used), Bytes(480));
+        writeAll(segment(used + 1), Bytes(480));
+        checkPasses(store);
+    }
+    SECTION("no gap: only empty files follow") {
+        writeAll(segment(used + 1), {});
+        checkPasses(store);
+    }
+}
+
+TEST_CASE("verifyStore reports the client's repair marker", "[casc][store_verify]") {
+    Store const store("marker");
+    writeAll(store.data("CASCRepair.mrk"), {});
+    checkReports(store, Kind::RepairMarker, "SC2Data/data/CASCRepair.mrk");
+}
+
 TEST_CASE("verifyStore reports records that do not fit the data", "[casc][store_verify]") {
     Store const store("records");
     auto const found = find(store, store.blobs[2]);
