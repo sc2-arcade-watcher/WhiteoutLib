@@ -171,90 +171,6 @@ std::optional<std::vector<u8>> readFile(const std::string& path) {
     return storages::common::readFileFully(path);
 }
 
-/// How much of a blob a client's store holds.
-enum class Holding : u8 { Whole, Part, Removed };
-
-/// What the records and the journal say about one key.
-class KeyState {
-public:
-    /// The records of a key in the order of the file: the first is the room for all of the blob,
-    /// any others are the parts that are there.
-    explicit KeyState(std::span<const LocalIdxRecord> records) {
-        if (records.empty())
-            return;
-        m_whole = spanOf(records.front());
-        for (auto const& part : records.size() > 1 ? records.subspan(1) : records)
-            m_present.push_back(spanOf(part));
-    }
-
-    void apply(const LocalIdxSlot& slot) {
-        m_removed = false;
-        auto const span = spanOf(slot);
-        switch (static_cast<LocalIdxSlotType>(slot.type)) {
-        case LocalIdxSlotType::Complete:
-            m_whole = span;
-            m_present = {span};
-            break;
-        case LocalIdxSlotType::Allocated:
-            m_whole = span;
-            m_present.clear();
-            break;
-        case LocalIdxSlotType::Removed:
-            m_whole.reset();
-            m_present.clear();
-            m_removed = true;
-            break;
-        case LocalIdxSlotType::Present:
-            m_present.push_back(span);
-            break;
-        case LocalIdxSlotType::Absent:
-            takeAway(span);
-            break;
-        }
-    }
-
-    Holding holding() const {
-        if (m_removed)
-            return Holding::Removed;
-        if (!m_whole)
-            return Holding::Part;
-        auto spans = m_present;
-        std::sort(spans.begin(), spans.end(),
-                  [](const Span& a, const Span& b) { return a.start < b.start; });
-        u64 reached = m_whole->start;
-        for (auto const& span : spans) {
-            if (span.start <= reached)
-                reached = std::max(reached, span.end);
-        }
-        return reached >= m_whole->end ? Holding::Whole : Holding::Part;
-    }
-
-private:
-    struct Span {
-        u64 start;
-        u64 end;
-    };
-
-    static Span spanOf(const LocalIdxRecord& record) {
-        return {record.position(), record.position() + record.size};
-    }
-
-    void takeAway(const Span& gone) {
-        std::vector<Span> left;
-        for (auto const& span : m_present) {
-            if (span.start < std::min(span.end, gone.start))
-                left.push_back({span.start, std::min(span.end, gone.start)});
-            if (std::max(span.start, gone.end) < span.end)
-                left.push_back({std::max(span.start, gone.end), span.end});
-        }
-        m_present = std::move(left);
-    }
-
-    std::optional<Span> m_whole; ///< Where all of the blob goes.
-    std::vector<Span> m_present;
-    bool m_removed = false;
-};
-
 /// What an earlier writer and the client have put into a store.
 struct ExistingStore {
     struct Bucket {
@@ -265,10 +181,10 @@ struct ExistingStore {
     };
     std::array<Bucket, kNumBuckets> buckets;
     /// Every key in a record or in the journal, sorted.
-    std::vector<std::pair<ShortKey, Holding>> keys;
+    std::vector<std::pair<ShortKey, LocalHolding>> keys;
     u32 segments = 0; ///< Up to the last one the index names. Those after it are the writer's.
 
-    std::optional<Holding> find(std::span<const u8> eKey) const {
+    std::optional<LocalHolding> find(std::span<const u8> eKey) const {
         ShortKey key;
         std::copy_n(eKey.begin(), key.size(), key.begin());
         auto const it =
@@ -281,29 +197,8 @@ struct ExistingStore {
 
     /// Take in the parsed file of a bucket. It must have no problems.
     void add(u32 bucket, std::string name, const Key& hash, LocalIdx idx) {
-        std::map<ShortKey, std::vector<const LocalIdxSlot*>> slots;
-        for (auto const& slot : idx.slots)
-            slots[slot.key].push_back(&slot);
-        auto const& records = idx.records;
-        for (size_t first = 0; first < records.size();) {
-            size_t next = first + 1;
-            while (next < records.size() && records[next].key == records[first].key)
-                ++next;
-            KeyState state(std::span<const LocalIdxRecord>(records).subspan(first, next - first));
-            if (auto const it = slots.find(records[first].key); it != slots.end()) {
-                for (auto const* slot : it->second)
-                    state.apply(*slot);
-                slots.erase(it);
-            }
-            keys.emplace_back(records[first].key, state.holding());
-            first = next;
-        }
-        for (auto const& [key, list] : slots) {
-            KeyState state({});
-            for (auto const* slot : list)
-                state.apply(*slot);
+        for (auto const& [key, state] : replayLocalIdx(idx.records, idx.slots))
             keys.emplace_back(key, state.holding());
-        }
         buckets[bucket] = {std::move(name), hash, std::move(idx.records), std::move(idx.journal)};
     }
 };
@@ -445,11 +340,11 @@ struct RawStoreWriter::Impl {
         if (eKey.size() != kEKeySize)
             return fail(RawStoreError::BadInput, "an EKey has 16 bytes");
         auto const held = existing ? existing->find(eKey) : std::nullopt;
-        if (held == Holding::Part)
+        if (held == LocalHolding::Part)
             return fail(RawStoreError::KeyBlocked,
                         hexEncode(eKey) + ": the store holds only a part of this blob");
         // Journal slots apply after the records, so the removal would hit the new blob as well.
-        if (held == Holding::Removed)
+        if (held == LocalHolding::Removed)
             return fail(RawStoreError::KeyBlocked,
                         hexEncode(eKey) + ": the journal says that this blob was removed");
         if (held)
@@ -795,10 +690,10 @@ struct RawStoreWriter::Impl {
         segmentPosition = opts.segmentSize; // The next blob needs a new one.
         // Nothing names these blobs, so those behind a damaged one can go.
         bool damaged = false;
-        if (auto const error = scanSegments(used, end, false, damaged);
-            error != RawResumeError::None)
-            return error == RawResumeError::Inaccessible ? RawAppendError::Inaccessible
-                                                         : RawAppendError::Damaged;
+        if (auto const refusal = scanSegments(used, end, false, damaged);
+            refusal != RawResumeError::None)
+            return refusal == RawResumeError::Inaccessible ? RawAppendError::Inaccessible
+                                                           : RawAppendError::Damaged;
 
         // Only now is anything changed. The client makes this file anew at its start, and on
         // Windows it cannot be deleted while a client has it open.
@@ -1117,7 +1012,7 @@ std::optional<RawStoreWriter> RawStoreWriter::append(const std::string& root,
 bool RawStoreWriter::hasBlob(std::span<const u8> eKey) const {
     if (!m_impl || eKey.size() != kEKeySize)
         return false;
-    if (m_impl->existing && m_impl->existing->find(eKey) == Holding::Whole)
+    if (m_impl->existing && m_impl->existing->find(eKey) == LocalHolding::Whole)
         return true;
     const IndexEntry* entry = m_impl->index.insertWouldReplace(eKey);
     return entry && std::equal(eKey.begin(), eKey.end(), entry->eKey.begin());
