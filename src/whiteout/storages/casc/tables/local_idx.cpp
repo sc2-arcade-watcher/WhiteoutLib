@@ -73,6 +73,10 @@ void readRecord(const u8* p, LocalIdxRecord& record) {
     record.size = readLE32(p + 14);
 }
 
+LocalKeyState::Span spanOf(const LocalIdxRecord& record) {
+    return {record.position(), record.position() + record.size};
+}
+
 /// Slot by slot up to the first unused one.
 void parseJournal(std::span<const u8> journal, LocalIdx& out) {
     size_t used = 0;
@@ -101,6 +105,98 @@ void parseJournal(std::span<const u8> journal, LocalIdx& out) {
 }
 
 } // namespace
+
+LocalKeyState::LocalKeyState(std::span<const LocalIdxRecord> records) {
+    if (records.empty())
+        return;
+    m_whole = spanOf(records.front());
+    for (auto const& part : records.size() > 1 ? records.subspan(1) : records)
+        m_present.push_back(spanOf(part));
+}
+
+void LocalKeyState::apply(const LocalIdxSlot& slot) {
+    auto const span = spanOf(slot);
+    switch (static_cast<LocalIdxSlotType>(slot.type)) {
+    case LocalIdxSlotType::Complete:
+        m_whole = span;
+        m_present = {span};
+        break;
+    case LocalIdxSlotType::Allocated:
+        m_whole = span;
+        m_present.clear();
+        break;
+    case LocalIdxSlotType::Removed:
+        m_whole.reset();
+        m_present.clear();
+        m_removed = true;
+        return;
+    case LocalIdxSlotType::Present:
+        m_present.push_back(span);
+        break;
+    case LocalIdxSlotType::Absent:
+        takeAway(span);
+        break;
+    default:
+        return;
+    }
+    m_removed = false;
+}
+
+std::vector<LocalKeyState::Span> LocalKeyState::present() const {
+    auto spans = m_present;
+    std::erase_if(spans, [](const Span& span) { return span.start >= span.end; });
+    std::sort(spans.begin(), spans.end(),
+              [](const Span& a, const Span& b) { return a.start < b.start; });
+    std::vector<Span> merged;
+    for (auto const& span : spans) {
+        if (!merged.empty() && span.start <= merged.back().end)
+            merged.back().end = std::max(merged.back().end, span.end);
+        else
+            merged.push_back(span);
+    }
+    return merged;
+}
+
+LocalHolding LocalKeyState::holding() const {
+    if (m_removed)
+        return LocalHolding::Removed;
+    if (!m_whole)
+        return LocalHolding::Part;
+    if (m_whole->start == m_whole->end)
+        return LocalHolding::Whole;
+    auto const parts = present();
+    bool const isWhole = std::any_of(parts.begin(), parts.end(), [this](const Span& part) {
+        return part.start <= m_whole->start && part.end >= m_whole->end;
+    });
+    return isWhole ? LocalHolding::Whole : LocalHolding::Part;
+}
+
+void LocalKeyState::takeAway(const Span& gone) {
+    std::vector<Span> left;
+    for (auto const& span : m_present) {
+        if (span.start < std::min(span.end, gone.start))
+            left.push_back({span.start, std::min(span.end, gone.start)});
+        if (std::max(span.start, gone.end) < span.end)
+            left.push_back({std::max(span.start, gone.end), span.end});
+    }
+    m_present = std::move(left);
+}
+
+std::map<std::array<u8, kLocalIdxKeySize>, LocalKeyState> replayLocalIdx(
+    std::span<const LocalIdxRecord> records, std::span<const LocalIdxSlot> slots) {
+    std::map<std::array<u8, kLocalIdxKeySize>, LocalKeyState> states;
+    for (size_t first = 0; first < records.size();) {
+        size_t next = first + 1;
+        while (next < records.size() && records[next].key == records[first].key)
+            ++next;
+        states.insert_or_assign(states.end(), records[first].key,
+                                LocalKeyState(records.subspan(first, next - first)));
+        first = next;
+    }
+    for (auto const& slot : slots)
+        states[slot.key].apply(slot);
+    return states;
+}
 
 LocalIdx parseLocalIdx(std::span<const u8> file, u32 bucket) {
     LocalIdx out;

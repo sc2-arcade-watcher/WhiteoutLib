@@ -218,9 +218,53 @@ struct Verifier {
         for (auto const& [kind, text] : idx.problems)
             problem(kind, name, text);
         report.journalSlots += idx.slots.size();
+        report.records += idx.records.size();
+        size_t const added = records.size();
+        addRecords(idx);
+        for (size_t i = added; i < records.size(); ++i)
+            total += records[i].size;
+    }
+
+    /// Take in the records of a bucket as they would be with the journal folded in.
+    void addRecords(const LocalIdx& idx) {
+        std::set<std::array<u8, kLocalIdxKeySize>> changed;
+        for (auto const& slot : idx.slots)
+            changed.insert(slot.key);
+        std::vector<Record> old;
         for (auto const& record : idx.records)
-            total += record.size;
-        records.insert(records.end(), idx.records.begin(), idx.records.end());
+            (changed.contains(record.key) ? old : records).push_back(record);
+
+        for (auto const& [key, state] : replayLocalIdx(old, idx.slots)) {
+            auto const& whole = state.whole();
+            if (!whole) {
+                // Removed, or parts of a blob nobody knows the place of.
+                if (!state.present().empty())
+                    ++report.partialBlobs;
+                continue;
+            }
+            records.push_back(recordOf(key, *whole));
+            if (state.holding() == LocalHolding::Whole)
+                continue;
+            size_t const before = records.size();
+            for (auto part : state.present()) {
+                part.start = std::max(part.start, whole->start);
+                part.end = std::min(part.end, whole->end);
+                if (part.start < part.end)
+                    records.push_back(recordOf(key, part));
+            }
+            if (records.size() == before)
+                records.push_back(recordOf(key, {0, 0}));
+        }
+    }
+
+    static Record recordOf(const std::array<u8, kLocalIdxKeySize>& key,
+                           const LocalKeyState::Span& span) {
+        Record record;
+        record.key = key;
+        record.archive = static_cast<u32>(span.start >> 30);
+        record.offset = static_cast<u32>(span.start & 0x3FFFFFFF);
+        record.size = static_cast<u32>(span.end - span.start);
+        return record;
     }
 
     // ---- Blobs ----
@@ -291,7 +335,6 @@ struct Verifier {
     }
 
     void checkBlobs() {
-        report.records = records.size();
         // Of a blob it has only made room for, the client lists the room and an empty record.
         std::erase_if(records, [this](const Record& record) {
             if (record.size == 0)

@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -64,6 +65,47 @@ struct LocalIdx {
 /// Read an .idx file of @p bucket. After a problem of the kind IdxDamaged there are no records,
 /// and after one with the size of the file no slots.
 LocalIdx parseLocalIdx(std::span<const u8> file, u32 bucket);
+
+/// How much of a blob a client's store holds.
+enum class LocalHolding : u8 { Whole, Part, Removed };
+
+/// What the records and the journal say about one key.
+class LocalKeyState {
+public:
+    /// Positions over all segments, see LocalIdxRecord::position().
+    struct Span {
+        u64 start;
+        u64 end;
+    };
+
+    /// The records of a key in the order of the file: the first is the room for all of the blob,
+    /// any others are the parts that are there.
+    explicit LocalKeyState(std::span<const LocalIdxRecord> records = {});
+
+    /// Slots of a type nobody knows change nothing.
+    void apply(const LocalIdxSlot& slot);
+
+    LocalHolding holding() const;
+
+    /// Where all of the blob goes, unless no record or slot says so.
+    const std::optional<Span>& whole() const {
+        return m_whole;
+    }
+    /// The parts that are there, in order. Those that touch are one.
+    std::vector<Span> present() const;
+
+private:
+    void takeAway(const Span& gone);
+
+    std::optional<Span> m_whole;
+    std::vector<Span> m_present;
+    bool m_removed = false;
+};
+
+/// The state of every key in the records of a bucket or its journal. Records of a key have to be
+/// next to each other.
+std::map<std::array<u8, kLocalIdxKeySize>, LocalKeyState> replayLocalIdx(
+    std::span<const LocalIdxRecord> records, std::span<const LocalIdxSlot> slots);
 
 /// Write an .idx file. @p records are sorted by key here; @p journal is LocalIdx::journal of the
 /// file this one replaces, or empty.
