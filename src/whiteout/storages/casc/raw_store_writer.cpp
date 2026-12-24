@@ -478,8 +478,8 @@ struct RawStoreWriter::Impl {
             return RawResumeError::Inaccessible;
         bool const finishBegan = marker == fs::file_type::regular;
         Found found;
-        if (auto const error = listFolder(finishBegan, found); error != RawResumeError::None)
-            return error;
+        if (auto const refusal = listFolder(finishBegan, found); refusal != RawResumeError::None)
+            return refusal;
 
         // All segments are looked at before anything is changed: one may turn out to be the
         // client's. finish() completes the last one before it writes the marker.
@@ -487,11 +487,11 @@ struct RawStoreWriter::Impl {
         bool damaged = false;
         for (u32 number = 0; number < found.segments; ++number) {
             bool const isComplete = finishBegan || number + 1 < found.segments;
-            auto const error = scanSegment(number, isComplete, scan == RawResumeError::None);
-            if (error != RawResumeError::None && error != RawResumeError::Damaged)
-                return error;
-            if (error == RawResumeError::Damaged && scan == RawResumeError::None) {
-                scan = error;
+            auto const refusal = scanSegment(number, isComplete, scan == RawResumeError::None);
+            if (refusal != RawResumeError::None && refusal != RawResumeError::Damaged)
+                return refusal;
+            if (refusal == RawResumeError::Damaged && scan == RawResumeError::None) {
+                scan = refusal;
                 damaged = isComplete;
             }
         }
