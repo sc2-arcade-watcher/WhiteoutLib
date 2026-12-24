@@ -648,10 +648,10 @@ struct RawStoreWriter::Impl {
         bool whole = true;
         for (u32 number = first; number < end; ++number) {
             bool const isClosed = isComplete || number + 1 < end;
-            auto const error = scanSegment(number, isClosed, whole);
-            if (error != RawResumeError::None && error != RawResumeError::Damaged)
-                return error;
-            if (error == RawResumeError::Damaged && whole) {
+            auto const refusal = scanSegment(number, isClosed, whole);
+            if (refusal != RawResumeError::None && refusal != RawResumeError::Damaged)
+                return refusal;
+            if (refusal == RawResumeError::Damaged && whole) {
                 whole = false;
                 damaged = isClosed;
             }
@@ -691,13 +691,13 @@ struct RawStoreWriter::Impl {
             return RawResumeError::Inaccessible;
         bool const finishBegan = marker == fs::file_type::regular;
         Found found;
-        if (auto const error = listFolder(finishBegan, found); error != RawResumeError::None)
-            return error;
+        if (auto const refusal = listFolder(finishBegan, found); refusal != RawResumeError::None)
+            return refusal;
 
         bool damaged = false;
-        if (auto const error = scanSegments(0, found.segments, finishBegan, damaged);
-            error != RawResumeError::None)
-            return error;
+        if (auto const refusal = scanSegments(0, found.segments, finishBegan, damaged);
+            refusal != RawResumeError::None)
+            return refusal;
         if (damaged && onDamage == RawResumeDamage::Refuse)
             return RawResumeError::Damaged;
 
