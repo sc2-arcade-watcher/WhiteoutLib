@@ -224,7 +224,7 @@ static void ensureNextFileDataId(WriteOverlay& overlay, const RootManifest* root
 
     u32 maxId = 0;
     if (root) {
-        root->enumerate([&](const RootEntry& re) -> bool {
+        root->enumerate([&](const RootEntry& re, std::string_view) -> bool {
             if (re.fileDataId != kInvalidFileDataId && re.fileDataId > maxId)
                 maxId = re.fileDataId;
             return true;
@@ -433,14 +433,15 @@ bool StorageWritable::save(const std::string& outputPath) {
     }
 
     if (m_impl->root) {
-        m_impl->root->enumerate([&](const RootEntry& re) -> bool {
-            OverlayKey const pathKey{storages::common::normalizeCascPath(re.path), std::nullopt};
+        m_impl->root->enumerate([&](const RootEntry& re, std::string_view path) -> bool {
+            OverlayKey const pathKey{storages::common::normalizeCascPath(std::string(path)),
+                                     std::nullopt};
             if (m_impl->writeOverlay->pendingDeletes.count(pathKey))
                 return true;
 
             // For WoW root entries with no path but a valid Jenkins hash,
             // check if the hash matches any pending write/delete path.
-            if (re.path.empty() && re.fileNameHash != 0) {
+            if (path.empty() && re.fileNameHash != 0) {
                 if (pendingDeleteHashes.count(re.fileNameHash))
                     return true;
                 if (pendingWriteHashes.count(re.fileNameHash))
@@ -453,7 +454,7 @@ bool StorageWritable::save(const std::string& outputPath) {
                     return true;
             }
 
-            if (!re.path.empty() && m_impl->writeOverlay->pendingWrites.count(pathKey))
+            if (!path.empty() && m_impl->writeOverlay->pendingWrites.count(pathKey))
                 return true;
 
             if (re.fileDataId != kInvalidFileDataId) {
@@ -463,7 +464,7 @@ bool StorageWritable::save(const std::string& outputPath) {
             }
 
             WriteEntry we;
-            we.path = re.path;
+            we.path = path;
             we.cKey = re.cKey;
             we.fileDataId = re.fileDataId;
             we.fileNameHash = re.fileNameHash;
