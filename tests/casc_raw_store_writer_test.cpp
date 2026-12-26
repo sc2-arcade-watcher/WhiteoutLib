@@ -855,7 +855,8 @@ void leaveUnfinished(const TestDir& dir, const std::vector<Blob>& blobs) {
 
 /// The store a writer makes of @p blobs without a stop.
 Tree finishedStore(const std::vector<Blob>& blobs, const Metadata& meta) {
-    TestDir dir("uninterrupted");
+    // Several tests call this, and ctest runs them at the same time.
+    TestDir dir("uninterrupted_" + std::to_string(std::random_device{}()));
     auto writer = mustCreate(dir);
     addAll(writer, blobs);
     meta.addTo(writer);
