@@ -1168,6 +1168,19 @@ TEST_CASE("RawStoreWriter::hasBlob wants the whole key", "[casc][raw_store]") {
     CHECK_FALSE(writer.hasBlob(std::span<const u8>(blob.key).first(9)));
 }
 
+TEST_CASE("RawStoreWriter::hasBlob knows keys whose short hashes are equal", "[casc][raw_store]") {
+    TestDir dir("has_blob_hash");
+    auto writer = mustCreate(dir);
+    // keyHash64 folds byte 8 into byte 7, the index into another one.
+    std::array<u8, 16> first{1, 2, 3, 4, 5, 6, 7, 9, 0, 1};
+    std::array<u8, 16> second{1, 2, 3, 4, 5, 6, 7, 0, 9, 1};
+    std::vector<u8> const bytes{'r', 'a', 'w', '!', '!'};
+    REQUIRE(writer.addRawBlob(first, bytes));
+    REQUIRE(writer.addRawBlob(second, bytes));
+    CHECK(writer.hasBlob(first));
+    CHECK(writer.hasBlob(second));
+}
+
 #ifdef __linux__
 // /dev/full accepts an open and fails every write with ENOSPC, like a disk that is full.
 TEST_CASE("RawStoreWriter reports a failed write and stops", "[casc][raw_store]") {

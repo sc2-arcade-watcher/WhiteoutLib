@@ -14,7 +14,6 @@
 #include "storage/store_checks.h"
 #include "storage/writer.h"
 #include "tables/config.h"
-#include "tables/flat_hash_map.h"
 #include "tables/index.h"
 
 #include <algorithm>
@@ -26,6 +25,7 @@
 #include <map>
 #include <set>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -172,7 +172,7 @@ struct RawStoreWriter::Impl {
     std::string detail;
 
     IndexTable index;
-    FlatHashMap<Key> keys; ///< All 16 bytes of each key in the index, which keeps nine.
+    std::unordered_set<Key, KeyHash64> keys; ///< Whole, as the index keeps nine bytes of each.
     std::array<u32, kNumBuckets> bucketCounts{};
 
     std::ofstream segment;
@@ -337,7 +337,7 @@ struct RawStoreWriter::Impl {
 
     void recordBlob(const Key& eKey, const IndexEntry& entry) {
         index.insert(entry);
-        keys.emplace(keyHash64(eKey), eKey);
+        keys.insert(eKey);
         ++bucketCounts[idxBucketOf(eKey)];
     }
 
@@ -685,8 +685,9 @@ std::optional<RawStoreWriter> RawStoreWriter::resume(const std::string& root,
 bool RawStoreWriter::hasBlob(std::span<const u8> eKey) const {
     if (!m_impl || eKey.size() != kEKeySize)
         return false;
-    const Key* held = m_impl->keys.find(keyHash64(eKey.data()));
-    return held && std::equal(eKey.begin(), eKey.end(), held->begin());
+    Key key;
+    std::copy(eKey.begin(), eKey.end(), key.begin());
+    return m_impl->keys.contains(key);
 }
 
 bool RawStoreWriter::addBlob(std::span<const u8> eKey, std::span<const u8> blte) {
