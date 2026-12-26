@@ -10,9 +10,11 @@
 #include "../common/md5.h"
 #include "codec/blte.h"
 #include "storage/constants.h"
+#include "storage/key_utils.h"
 #include "storage/store_checks.h"
 #include "storage/writer.h"
 #include "tables/config.h"
+#include "tables/flat_hash_map.h"
 #include "tables/index.h"
 
 #include <algorithm>
@@ -170,6 +172,7 @@ struct RawStoreWriter::Impl {
     std::string detail;
 
     IndexTable index;
+    FlatHashMap<Key> keys; ///< All 16 bytes of each key in the index, which keeps nine.
     std::array<u32, kNumBuckets> bucketCounts{};
 
     std::ofstream segment;
@@ -297,7 +300,7 @@ struct RawStoreWriter::Impl {
             return fail(RawStoreError::BadInput,
                         hexEncode(eKey) + (sameKey ? ": the store already has a blob with this key"
                                                    : ": the key shares its index slot with " +
-                                                         hexEncode16(taken->eKey)));
+                                                         hexEncode(taken->eKey)));
         }
         if (bytes.size() > opts.segmentSize - kSegmentReserved - kArchiveEntryHeaderSize)
             return fail(RawStoreError::BadInput,
@@ -318,7 +321,7 @@ struct RawStoreWriter::Impl {
             return false;
 
         IndexEntry entry;
-        entry.eKey = eKey;
+        std::copy_n(eKey.begin(), entry.eKey.size(), entry.eKey.begin());
         entry.archiveIndex = segmentCount - 1;
         entry.archiveOffset = segmentPosition;
         entry.encodedSize = static_cast<u32>(bytes.size()) + kArchiveEntryHeaderSize;
@@ -328,13 +331,14 @@ struct RawStoreWriter::Impl {
             return false;
 
         segmentPosition += entry.encodedSize;
-        recordBlob(entry);
+        recordBlob(eKey, entry);
         return true;
     }
 
-    void recordBlob(const IndexEntry& entry) {
+    void recordBlob(const Key& eKey, const IndexEntry& entry) {
         index.insert(entry);
-        ++bucketCounts[idxBucketOf(entry.eKey)];
+        keys.emplace(keyHash64(eKey), eKey);
+        ++bucketCounts[idxBucketOf(eKey)];
     }
 
     /// Whether the index has an entry for every blob taken. If not, the store cannot be saved.
@@ -439,8 +443,10 @@ struct RawStoreWriter::Impl {
             if (!read(header))
                 return RawResumeError::Inaccessible;
 
+            Key eKey;
+            std::reverse_copy(header.begin(), header.begin() + kEKeySize, eKey.begin());
             IndexEntry entry;
-            std::reverse_copy(header.begin(), header.begin() + kEKeySize, entry.eKey.begin());
+            std::copy_n(eKey.begin(), entry.eKey.size(), entry.eKey.begin());
             entry.archiveIndex = number;
             entry.archiveOffset = position;
             entry.encodedSize = readLE32(header.data() + kEKeySize);
@@ -448,19 +454,19 @@ struct RawStoreWriter::Impl {
                 return RawResumeError::Damaged;
             blob.resize(entry.encodedSize - header.size());
             // The header's checksums cover the key, the size and the place.
-            if (header != makeLocalEntryHeader(entry.eKey, static_cast<u32>(blob.size()), number,
+            if (header != makeLocalEntryHeader(eKey, static_cast<u32>(blob.size()), number,
                                                position) ||
-                index.insertWouldReplace(entry.eKey))
+                index.insertWouldReplace(eKey))
                 return RawResumeError::Damaged;
             if (!read(blob))
                 return RawResumeError::Inaccessible;
             // A blob that is not BLTE cannot be checked. In a completed segment, which has been
             // flushed to the disk, it is as good as when it was added.
             bool const isBlte = blob.size() >= 4 && std::memcmp(blob.data(), "BLTE", 4) == 0;
-            if (isBlte ? !blobDefect(entry.eKey, blob).empty() : !isComplete)
+            if (isBlte ? !blobDefect(eKey, blob).empty() : !isComplete)
                 return RawResumeError::Damaged;
 
-            recordBlob(entry);
+            recordBlob(eKey, entry);
             position += entry.encodedSize;
             segmentCount = number + 1;
             segmentPosition = position;
@@ -679,8 +685,8 @@ std::optional<RawStoreWriter> RawStoreWriter::resume(const std::string& root,
 bool RawStoreWriter::hasBlob(std::span<const u8> eKey) const {
     if (!m_impl || eKey.size() != kEKeySize)
         return false;
-    const IndexEntry* entry = m_impl->index.insertWouldReplace(eKey);
-    return entry && std::equal(eKey.begin(), eKey.end(), entry->eKey.begin());
+    const Key* held = m_impl->keys.find(keyHash64(eKey.data()));
+    return held && std::equal(eKey.begin(), eKey.end(), held->begin());
 }
 
 bool RawStoreWriter::addBlob(std::span<const u8> eKey, std::span<const u8> blte) {
