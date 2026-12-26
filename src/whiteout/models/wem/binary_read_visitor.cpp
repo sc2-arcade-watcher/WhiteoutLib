@@ -9,6 +9,54 @@ namespace whiteout {
 namespace models {
 namespace wem {
 
+void BinaryReadVisitor::damage(std::string why) {
+    if (!damaged_) {
+        issues_.add(std::move(why));
+    }
+    damaged_ = true;
+}
+
+void BinaryReadVisitor::spend(u64 bytes) {
+    if (bytes > budget_) {
+        damage("the same parts of the file are named over and over");
+    }
+    budget_ -= std::min(bytes, budget_);
+}
+
+bool BinaryReadVisitor::enter(const Reference& ref, u32 tag, const char* name, Place& back) {
+    if (ref.entries == 0 || stopped()) {
+        return false;
+    }
+    if (ref.index >= index_.size()) {
+        damage(std::string(name) + " names chunk " + std::to_string(ref.index) + " of " +
+               std::to_string(index_.size()));
+        return false;
+    }
+    const IndexEntry& entry = index_[ref.index];
+    if (entry.tag != tag) {
+        issues_.add("Tag mismatch for " + std::string(name) + ": expected " + std::to_string(tag) +
+                    ", got " + std::to_string(entry.tag) + "; left empty");
+        return false;
+    }
+    if (ref.entries > entry.count || entry.offset >= fileSize_) {
+        damage(std::string(name) + " names " + std::to_string(ref.entries) + " elements of the " +
+               std::to_string(entry.count) + " at byte " + std::to_string(entry.offset));
+        return false;
+    }
+    back = Place{reader_.getPosition(), currentVersion_, entry.offset};
+    currentVersion_ = entry.version;
+    reader_.setPosition(entry.offset);
+    return true;
+}
+
+void BinaryReadVisitor::leave(const Place& back) {
+    if (reader_.isValid()) {
+        spend(reader_.getPosition() - back.start);
+    }
+    currentVersion_ = back.version;
+    reader_.setPosition(back.position);
+}
+
 /**
  * @brief Captures every index entry this build cannot account for (§11.4).
  *
@@ -43,16 +91,15 @@ void BinaryReadVisitor::collectUnknownChunks(u32 indexOffset) {
         }
 
         const auto next = std::upper_bound(boundaries.begin(), boundaries.end(), entry.offset);
-        const u32 end = next == boundaries.end() ? indexOffset : *next;
+        const u32 end = std::min(next == boundaries.end() ? indexOffset : *next, fileSize_);
         if (end <= entry.offset) {
-            issues_.push_back("Unknown chunk at slot " + std::to_string(slot) +
-                              " has no extent; not preserved");
+            issues_.add("Unknown chunk at slot " + std::to_string(slot) +
+                        " has no extent; not preserved");
             continue;
         }
-
-        reader_.setPosition(entry.offset);
-        if (!fits(end - entry.offset, 1, "unknown chunk bytes")) {
-            continue;
+        spend(end - entry.offset);
+        if (stopped()) {
+            return;
         }
 
         UnknownChunk chunk;
@@ -61,6 +108,7 @@ void BinaryReadVisitor::collectUnknownChunks(u32 indexOffset) {
         chunk.count = entry.count;
         chunk.index = static_cast<u32>(slot);
         chunk.data.resize(end - entry.offset);
+        reader_.setPosition(entry.offset);
         reader_.readBytes(reinterpret_cast<char*>(chunk.data.data()),
                           static_cast<u32>(chunk.data.size()));
         unknown_.push_back(std::move(chunk));
@@ -69,25 +117,12 @@ void BinaryReadVisitor::collectUnknownChunks(u32 indexOffset) {
 
 void BinaryReadVisitor::readString(std::string& text) {
     const Reference ref = reader_.read<Reference>();
-    if (ref.entries == 0) {
-        text.clear();
-        return;
-    }
-
-    if (ref.index >= index_.size()) {
-        issues_.push_back("String reference index out of bounds: " + std::to_string(ref.index));
-        text.clear();
-        return;
-    }
-
-    const auto savedPos = reader_.getPosition();
-    reader_.setPosition(index_[ref.index].offset);
-    if (fits(ref.entries, 1, "string bytes")) {
+    text.clear();
+    Place back;
+    if (enter(ref, ChunkTagTraits<char>::value, "text", back)) {
         text = reader_.readString(ref.entries, false);
-    } else {
-        text.clear();
+        leave(back);
     }
-    reader_.setPosition(savedPos);
 }
 
 } // namespace wem

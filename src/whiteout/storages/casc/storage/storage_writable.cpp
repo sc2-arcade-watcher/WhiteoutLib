@@ -12,6 +12,7 @@
 
 #include <whiteout/storages/casc/storage_writable.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -223,7 +224,7 @@ static void ensureNextFileDataId(WriteOverlay& overlay, const RootManifest* root
 
     u32 maxId = 0;
     if (root) {
-        root->enumerate([&](const RootEntry& re) -> bool {
+        root->enumerate([&](const RootEntry& re, std::string_view) -> bool {
             if (re.fileDataId != kInvalidFileDataId && re.fileDataId > maxId)
                 maxId = re.fileDataId;
             return true;
@@ -398,6 +399,13 @@ bool StorageWritable::save(const std::string& outputPath) {
 
     namespace fs = std::filesystem;
 
+    RootFormat const rootFmt =
+        m_impl->root ? m_impl->root->format() : m_impl->writeOverlay->requestedRootFormat;
+    if (!canWriteRoot(rootFmt)) {
+        s_lastError = kSaveFailed;
+        return false;
+    }
+
     // Build merged file list.
     std::vector<WriteEntry> entries;
 
@@ -425,14 +433,15 @@ bool StorageWritable::save(const std::string& outputPath) {
     }
 
     if (m_impl->root) {
-        m_impl->root->enumerate([&](const RootEntry& re) -> bool {
-            OverlayKey const pathKey{storages::common::normalizeCascPath(re.path), std::nullopt};
+        m_impl->root->enumerate([&](const RootEntry& re, std::string_view path) -> bool {
+            OverlayKey const pathKey{storages::common::normalizeCascPath(std::string(path)),
+                                     std::nullopt};
             if (m_impl->writeOverlay->pendingDeletes.count(pathKey))
                 return true;
 
             // For WoW root entries with no path but a valid Jenkins hash,
             // check if the hash matches any pending write/delete path.
-            if (re.path.empty() && re.fileNameHash != 0) {
+            if (path.empty() && re.fileNameHash != 0) {
                 if (pendingDeleteHashes.count(re.fileNameHash))
                     return true;
                 if (pendingWriteHashes.count(re.fileNameHash))
@@ -445,7 +454,7 @@ bool StorageWritable::save(const std::string& outputPath) {
                     return true;
             }
 
-            if (!re.path.empty() && m_impl->writeOverlay->pendingWrites.count(pathKey))
+            if (!path.empty() && m_impl->writeOverlay->pendingWrites.count(pathKey))
                 return true;
 
             if (re.fileDataId != kInvalidFileDataId) {
@@ -455,7 +464,7 @@ bool StorageWritable::save(const std::string& outputPath) {
             }
 
             WriteEntry we;
-            we.path = re.path;
+            we.path = path;
             we.cKey = re.cKey;
             we.fileDataId = re.fileDataId;
             we.fileNameHash = re.fileNameHash;
@@ -502,6 +511,14 @@ bool StorageWritable::save(const std::string& outputPath) {
                     entries[pr.entryIndex].hasPreEncoded = true;
                 }
             }
+        }
+
+        // A file whose blob is not held locally cannot be copied, and writing it
+        // without its content would replace it with an empty file.
+        if (std::any_of(entries.begin(), entries.end(),
+                        [](const WriteEntry& e) { return e.encodedBlob.empty(); })) {
+            s_lastError = kSaveFailed;
+            return false;
         }
     }
 
@@ -554,12 +571,7 @@ bool StorageWritable::save(const std::string& outputPath) {
         entries.push_back(std::move(we));
     }
 
-    // 3. Determine root format.
-    RootFormat rootFmt = m_impl->writeOverlay->requestedRootFormat;
-    if (m_impl->root)
-        rootFmt = m_impl->root->format();
-
-    // 3a. Serialize CoreTOC for D3/D4 formats and add as a file entry.
+    // 3. Serialize CoreTOC for D3/D4 formats and add as a file entry.
     if (m_impl->writeOverlay->coreToc && !m_impl->writeOverlay->reservedFileIds.empty()) {
 
         std::vector<u8> tocData;

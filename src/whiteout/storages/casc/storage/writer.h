@@ -10,6 +10,8 @@
 #include <whiteout/interfaces.h>
 #include <whiteout/storages/casc/types.h>
 
+#include "constants.h"
+
 #include <array>
 #include <string>
 #include <vector>
@@ -31,6 +33,7 @@ struct WriteEntry {
     // Pre-encoded data from source (raw-copy path).
     std::vector<u8> encodedBlob;
     bool hasPreEncoded = false; // If true, skip encode — copy blob directly.
+    bool sharesBlob = false;    // Set by writeStorage: an earlier entry holds this content's blob.
 
     // Keys (filled during source raw-copy, or computed during write).
     std::array<u8, 16> cKey{};
@@ -46,6 +49,22 @@ struct WriterOptions {
     std::string product = "custom";
     std::string version = "1.0.0";
 };
+
+/// The 30-byte header that precedes each blob in a local data.NNN: reversed EKey, LE32 size
+/// including this header, two zero flag bytes, a Jenkins hash at +22 and an offset-salted fold
+/// at +26. @p archiveOffset is where the header itself starts in data.@p archiveIndex.
+std::array<u8, kArchiveEntryHeaderSize> makeLocalEntryHeader(const std::array<u8, 16>& eKey,
+                                                             u32 blobSize, u32 archiveIndex,
+                                                             u32 archiveOffset);
+
+/// @return true if writeStorage() can write a root of this format. The formats it
+///         cannot write would come out as TVFS roots.
+bool canWriteRoot(RootFormat format);
+
+/// Set the two checksums, at +22 and +26, of the local header @p hdr from the 22 bytes before them
+/// and from where it sits.
+void sealLocalEntryHeader(std::array<u8, kArchiveEntryHeaderSize>& hdr, u32 archiveIndex,
+                          u32 archiveOffset);
 
 /// Build and persist a complete CASC storage to disk.
 /// @param outputDir  Directory to write the storage into.

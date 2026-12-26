@@ -12,6 +12,7 @@
 #include "../tables/encoding.h"
 #include "../tables/index.h"
 #include "constants.h"
+#include "key_utils.h"
 #include "writer.h"
 
 #include <whiteout/common_types.h>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <numeric>
 
 namespace whiteout::storages::casc {
@@ -47,30 +49,45 @@ static constexpr u8 kShmemVersion = 7;
 // Helpers
 // ============================================================================
 
-/// Build a 30-byte archive entry header.
-/// Layout per CASC reference: EKey(16 reversed) + encodedSize(4 LE) + flags(2) + checksum(8).
-/// Key bytes are reversed (big-endian key → little-endian storage order) per
-/// cas::MakeFileHeader convention.
-/// The checksum is MD5(header[0:22] + LE32(archiveOffset)), first 8 bytes.
-static std::array<u8, kArchiveEntryHeaderSize> makeArchiveEntryHeader(
-    const std::array<u8, 16>& eKey, u32 encodedSize, u32 archiveOffset) {
+// Seed of the +22 hash and xor table of the +26 fold in the local entry header. CascLib documents
+// both (CascReadFile.cpp VerifyHeaderSpan, from Agent.exe); the archive bits in the fold's offset
+// match the clients' 30-bit .idx offsets.
+static constexpr u32 kLocalHeaderSeed = 0x3D6BE971;
+static constexpr std::array<u32, 16> kLocalHeaderXor = {
+    0x049396B8, 0x72A82A9B, 0xEE626CCA, 0x9917754F, 0x15DE40B1, 0xF5A8A9B6, 0x421EAC7E, 0xA9D55C9A,
+    0x317FD40C, 0x04FAF80D, 0x3D6BE971, 0x52933CFD, 0x27F64B7D, 0xC6F5C11B, 0xD5757E3A, 0x6C388745};
+
+std::array<u8, kArchiveEntryHeaderSize> makeLocalEntryHeader(const std::array<u8, 16>& eKey,
+                                                             u32 blobSize, u32 archiveIndex,
+                                                             u32 archiveOffset) {
     std::array<u8, kArchiveEntryHeaderSize> hdr{};
-    // Key bytes stored in reversed order per MakeFileHeader.
     for (int i = 0; i < 16; ++i)
         hdr[i] = eKey[15 - i];
-    writeLE32(hdr.data() + 16, encodedSize);
-    // Bytes 20–21: flags (channel byte + reserved) — zero for data channel.
-    hdr[20] = 0;
-    hdr[21] = 0;
-    // Bytes 22–29: header checksum = first 8 bytes of MD5(header[0:22] + LE32(offset)).
-    storages::common::MD5 hasher;
-    hasher.update(hdr.data(), 22);
-    u8 offsetLE[4];
-    writeLE32(offsetLE, archiveOffset);
-    hasher.update(offsetLE, 4);
-    auto hash = hasher.finalize();
-    std::memcpy(hdr.data() + 22, hash.data(), 8);
+    writeLE32(hdr.data() + 16, blobSize + kArchiveEntryHeaderSize);
+    // +20 flags and +21 stay zero for a data entry.
+
+    sealLocalEntryHeader(hdr, archiveIndex, archiveOffset);
     return hdr;
+}
+
+void sealLocalEntryHeader(std::array<u8, kArchiveEntryHeaderSize>& hdr, u32 archiveIndex,
+                          u32 archiveOffset) {
+    u32 pc = kLocalHeaderSeed;
+    u32 pb = 0;
+    storages::common::jenkinsHashlittle2(hdr.data(), 22, pc, pb);
+    writeLE32(hdr.data() + 22, pc);
+
+    u32 const encodedOffset = (archiveOffset & 0x3FFFFFFF) | ((archiveIndex & 3) << 30);
+    u32 const salt = encodedOffset + kArchiveEntryHeaderSize;
+    u8 saltBytes[4];
+    writeLE32(saltBytes, kLocalHeaderXor[salt & 0x0F] ^ salt);
+    u8 folded[4] = {};
+    for (u32 i = 0; i < 26; ++i)
+        folded[(i + encodedOffset) & 3] ^= hdr[i];
+    for (u32 j = 0; j < 4; ++j) {
+        u32 const k = (j + 26 + encodedOffset) & 3;
+        hdr[26 + j] = folded[k] ^ saltBytes[k];
+    }
 }
 
 /// Generate `.build.info` content.
@@ -590,6 +607,23 @@ static std::vector<u8> serializeOwRoot(const std::vector<WriteEntry>& entries) {
 // writeStorage
 // ============================================================================
 
+bool canWriteRoot(RootFormat format) {
+    switch (format) {
+    case RootFormat::Tvfs:
+    case RootFormat::WowTvfs: // Written as TVFS.
+    case RootFormat::Diablo4: // Written as TVFS.
+    case RootFormat::Diablo3:
+    case RootFormat::Wow:
+    case RootFormat::Overwatch:
+        return true;
+    case RootFormat::Mndx:
+    case RootFormat::Agent:
+    case RootFormat::Unknown:
+        return false;
+    }
+    return false;
+}
+
 bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries,
                   const WriterOptions& opts, interfaces::WorkerPool* pool) {
     namespace fs = std::filesystem;
@@ -625,8 +659,8 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         entryOpts.compress = entry.compress;
         entry.encodedBlob = blteEncode(entry.rawData, entryOpts, nullptr);
 
-        // Compute EKey = MD5(encodedBlob).
-        entry.eKey = storages::common::md5Hash(entry.encodedBlob);
+        // The EKey covers the BLTE header only, when the blob has one.
+        entry.eKey = blteEKey(entry.encodedBlob);
     };
 
     if (pool && toEncode.size() > 1) {
@@ -644,6 +678,17 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
     } else {
         for (size_t const idx : toEncode)
             encodeEntry(idx);
+    }
+
+    // Entries with the same content share the first one's blob: ENCODING may list a CKey only once.
+    std::map<std::array<u8, 16>, size_t> firstWithContent;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto const [it, isFirst] = firstWithContent.try_emplace(entries[i].cKey, i);
+        if (isFirst || isZeroKey(entries[i].cKey))
+            continue;
+        entries[i].eKey = entries[it->second].eKey;
+        entries[i].encodedBlob.clear();
+        entries[i].sharesBlob = true;
     }
 
     // -----------------------------------------------------------------------
@@ -684,13 +729,13 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
     blteOpts.frameSize = opts.blteFrameSize;
     blteOpts.compress = true;
     auto rootBlte = blteEncode(rootRaw, blteOpts, pool);
-    auto rootEKey = storages::common::md5Hash(rootBlte);
+    auto rootEKey = blteEKey(rootBlte);
 
     // BLTE-encode D3 subdirectory blob if present.
     if (!d3SubdirRaw.empty()) {
         [[maybe_unused]] auto d3SubdirCKey = storages::common::md5Hash(d3SubdirRaw);
         d3SubdirBlte = blteEncode(d3SubdirRaw, blteOpts, pool);
-        d3SubdirEKey = storages::common::md5Hash(d3SubdirBlte);
+        d3SubdirEKey = blteEKey(d3SubdirBlte);
     }
 
     // -----------------------------------------------------------------------
@@ -701,12 +746,14 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
 
     EncodingTable encodingTable;
     for (auto& entry : entries) {
+        if (entry.sharesBlob)
+            continue;
         EncodingEntry ee;
         ee.cKey = entry.cKey;
         ee.eKey = entry.eKey;
         ee.fileSize = entry.fileSize;
-        ee.eSpec = buildESpec(entry.compress, entry.fileSize, opts.blteFrameSize);
-        encodingTable.insert(ee);
+        ee.encodedSize = entry.encodedBlob.size();
+        encodingTable.insert(ee, buildESpec(entry.compress, entry.fileSize, opts.blteFrameSize));
     }
 
     // Add D3 subdirectory blob to encoding table (resolver must find it by CKey).
@@ -715,8 +762,8 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         subdirEnc.cKey = storages::common::md5Hash(d3SubdirRaw);
         subdirEnc.eKey = d3SubdirEKey;
         subdirEnc.fileSize = d3SubdirRaw.size();
-        subdirEnc.eSpec = buildESpec(true, d3SubdirRaw.size(), opts.blteFrameSize);
-        encodingTable.insert(subdirEnc);
+        subdirEnc.encodedSize = d3SubdirBlte.size();
+        encodingTable.insert(subdirEnc, buildESpec(true, d3SubdirRaw.size(), opts.blteFrameSize));
     }
 
     // Add root to encoding table so resolveCKey(rootCKey) works.
@@ -725,8 +772,8 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         rootEnc.cKey = rootCKey;
         rootEnc.eKey = rootEKey;
         rootEnc.fileSize = rootRaw.size();
-        rootEnc.eSpec = buildESpec(true, rootRaw.size(), opts.blteFrameSize);
-        encodingTable.insert(rootEnc);
+        rootEnc.encodedSize = rootBlte.size();
+        encodingTable.insert(rootEnc, buildESpec(true, rootRaw.size(), opts.blteFrameSize));
     }
 
     // Build a minimal DOWNLOAD manifest (required by CascLib).
@@ -740,7 +787,7 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
 
     auto downloadCKey = storages::common::md5Hash(downloadRaw);
     auto downloadBlte = blteEncode(downloadRaw, blteOpts, pool);
-    auto downloadEKey = storages::common::md5Hash(downloadBlte);
+    auto downloadEKey = blteEKey(downloadBlte);
     u64 const downloadEncodedSize = downloadBlte.size();
 
     // Add download manifest to encoding table.
@@ -749,16 +796,20 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         dlEnc.cKey = downloadCKey;
         dlEnc.eKey = downloadEKey;
         dlEnc.fileSize = downloadRaw.size();
-        dlEnc.eSpec = buildESpec(true, downloadRaw.size(), opts.blteFrameSize);
-        encodingTable.insert(dlEnc);
+        dlEnc.encodedSize = downloadBlte.size();
+        encodingTable.insert(dlEnc, buildESpec(true, downloadRaw.size(), opts.blteFrameSize));
     }
 
-    // Serialize encoding table → BLTE-encode → get encoding CKey/EKey.
-    auto encodingRaw = encodingTable.serialize();
+    // Serialize encoding table → BLTE-encode → get encoding CKey/EKey. The table ends with the
+    // ESpec it is encoded with (blteOpts below); a table that fits one frame says so.
+    auto encodingRaw =
+        encodingTable.serialize(buildESpec(true, opts.blteFrameSize + 1u, opts.blteFrameSize));
+    if (encodingRaw.size() <= opts.blteFrameSize)
+        encodingRaw = encodingTable.serialize(buildESpec(true, 0, opts.blteFrameSize));
     auto encodingCKey = storages::common::md5Hash(encodingRaw);
 
     auto encodingBlte = blteEncode(encodingRaw, blteOpts, pool);
-    auto encodingEKey = storages::common::md5Hash(encodingBlte);
+    auto encodingEKey = blteEKey(encodingBlte);
     u64 const encodingEncodedSize = encodingBlte.size();
 
     // -----------------------------------------------------------------------
@@ -775,6 +826,8 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
     blobs.reserve(entries.size() + 2);
 
     for (auto& entry : entries) {
+        if (entry.sharesBlob)
+            continue;
         ArchiveBlob ab;
         ab.eKey = entry.eKey;
         ab.encodedData = std::move(entry.encodedBlob);
@@ -830,15 +883,15 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
 
         // Record index entry.
         IndexEntry ie;
-        ie.eKey = blob.eKey;
+        std::copy_n(blob.eKey.begin(), ie.eKey.size(), ie.eKey.begin());
         ie.archiveIndex = archiveIndex;
         ie.archiveOffset = archiveOffset;
         ie.encodedSize = encodedSize;
         indexTable.insert(ie);
 
         // Write archive entry header + data.
-        auto hdr = makeArchiveEntryHeader(blob.eKey, static_cast<u32>(blob.encodedData.size()),
-                                          archiveOffset);
+        auto hdr = makeLocalEntryHeader(blob.eKey, static_cast<u32>(blob.encodedData.size()),
+                                        archiveIndex, archiveOffset);
         currentArchive.insert(currentArchive.end(), hdr.begin(), hdr.end());
         currentArchive.insert(currentArchive.end(), blob.encodedData.begin(),
                               blob.encodedData.end());

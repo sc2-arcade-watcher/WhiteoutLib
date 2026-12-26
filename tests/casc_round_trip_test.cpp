@@ -8,10 +8,17 @@
 #include <whiteout/storages/casc/storage_writable.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include "../src/whiteout/storages/common/md5.h"
+
+#include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -282,5 +289,189 @@ TEST_CASE("Multiple Saves", "[casc][round_trip]") {
 }
 
 // ============================================================================
+// Test 6: A key listed several times in its .idx (partly resident blob)
+// ============================================================================
+
+/// Find the .idx record of the largest blob under @p dataDir and list its key
+/// three times: whole, cut short at the same start, and a piece inside it.
+static bool addPartialRecords(const std::filesystem::path& dataDir, bool wholeFirst) {
+    namespace fs = std::filesystem;
+    fs::path bestPath;
+    std::vector<char> bestFile;
+    size_t bestPos = 0;
+    u32 bestSize = 0;
+    for (auto const& entry : fs::directory_iterator(dataDir)) {
+        if (entry.path().extension() != ".idx")
+            continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        std::vector<char> file(std::istreambuf_iterator<char>(in), {});
+        u32 length = 0;
+        std::memcpy(&length, file.data() + 0x20, 4);
+        for (size_t pos = 40; pos + 18 <= 40 + length; pos += 18) {
+            u32 size = 0;
+            std::memcpy(&size, file.data() + pos + 14, 4);
+            if (size > bestSize) {
+                bestPath = entry.path();
+                bestFile = file;
+                bestPos = pos;
+                bestSize = size;
+            }
+        }
+    }
+    if (bestSize <= 0x10000)
+        return false;
+
+    std::array<char, 18> whole{};
+    std::memcpy(whole.data(), bestFile.data() + bestPos, 18);
+    auto shorter = whole;
+    u32 size = bestSize / 2;
+    std::memcpy(shorter.data() + 14, &size, 4);
+    auto inside = whole;
+    // Bytes 9..13 are a big-endian offset; move it into the blob.
+    u64 packed = 0;
+    for (int i = 9; i < 14; ++i)
+        packed = (packed << 8) | u8(inside[i]);
+    packed += 0x10000;
+    for (int i = 13; i >= 9; --i, packed >>= 8)
+        inside[i] = char(packed & 0xFF);
+    size = 0x1000;
+    std::memcpy(inside.data() + 14, &size, 4);
+
+    std::vector<char> records;
+    for (auto const& r :
+         wholeFirst ? std::array{whole, shorter, inside} : std::array{inside, shorter, whole})
+        records.insert(records.end(), r.begin(), r.end());
+
+    u32 length = 0;
+    std::memcpy(&length, bestFile.data() + 0x20, 4);
+    length += 36;
+    std::memcpy(bestFile.data() + 0x20, &length, 4);
+    bestFile.erase(bestFile.begin() + bestPos, bestFile.begin() + bestPos + 18);
+    bestFile.insert(bestFile.begin() + bestPos, records.begin(), records.end());
+    std::ofstream out(bestPath, std::ios::binary | std::ios::trunc);
+    out.write(bestFile.data(), std::streamsize(bestFile.size()));
+    return bool(out);
+}
+
+TEST_CASE("Repeated Index Keys", "[casc][round_trip]") {
+    namespace fs = std::filesystem;
+    auto const utf8 = [](const fs::path& p) {
+        auto const s = p.u8string();
+        return std::string(s.begin(), s.end());
+    };
+    fs::path const dir = fs::temp_directory_path() / "whiteout_casc_repeated_keys";
+    fs::path const copyDir = fs::temp_directory_path() / "whiteout_casc_repeated_keys_copy";
+    cleanDir(utf8(dir));
+
+    // Incompressible, so the blob stays larger than one 64 KiB BLTE frame.
+    std::vector<u8> data(256 * 1024);
+    u32 state = 1;
+    for (auto& b : data) {
+        state = state * 1664525u + 1013904223u;
+        b = u8(state >> 24);
+    }
+    {
+        auto storage = StorageWritable::create();
+        REQUIRE(storage.writeFile("partial.bin", data));
+        REQUIRE(storage.save(utf8(dir)));
+    }
+
+    bool const wholeFirst = GENERATE(true, false);
+    CAPTURE(wholeFirst);
+    REQUIRE(addPartialRecords(dir / "Data" / "data", wholeFirst));
+
+    for (u32 const flags : {StorageFeatureFlags::None, StorageFeatureFlags::LazyIdxBuckets}) {
+        CAPTURE(flags);
+        cleanDir(utf8(copyDir));
+        OpenOptions opts;
+        opts.path = utf8(dir);
+        opts.flags = flags;
+        {
+            auto storage = StorageWritable::open(opts);
+            REQUIRE(storage.has_value());
+            CHECK((storage->readFile("partial.bin") == data));
+            REQUIRE(storage->save(utf8(copyDir)));
+        }
+        auto copy = Storage::open(utf8(copyDir));
+        REQUIRE(copy.has_value());
+        CHECK((copy->readFile("partial.bin") == data));
+    }
+
+    cleanDir(utf8(dir));
+    cleanDir(utf8(copyDir));
+}
+
+// ============================================================================
 // Main
 // ============================================================================
+
+TEST_CASE("Entries listed under their CKey read back by that name", "[casc][round_trip]") {
+    // enumerate() lists ENCODING entries no root names (here the root manifest's own blob) under
+    // their CKey as 32 hex digits; the path-taking calls must accept the name it hands out.
+    const std::string testDir = "test_casc_ckey_names";
+    cleanDir(testDir);
+    {
+        auto storage = StorageWritable::create();
+        storage.writeFile("a/one.bin", makeTestData(300, 1));
+        storage.writeFile("b/two.bin", makeTestData(5000, 2));
+        REQUIRE(storage.save(testDir));
+    }
+    auto s = Storage::open(testDir);
+    REQUIRE(s.has_value());
+
+    struct Listed {
+        std::string path;
+        std::array<u8, 16> cKey;
+        u64 fileSize;
+    };
+    std::vector<Listed> unnamed;
+    s->enumerate([&](const EnumerateEntry& e) {
+        bool hex = e.path.size() == 32;
+        for (char c : e.path)
+            hex = hex && std::isxdigit(static_cast<unsigned char>(c));
+        if (hex)
+            unnamed.push_back({std::string(e.path), e.cKey, e.fileSize});
+        return true;
+    });
+    REQUIRE_FALSE(unnamed.empty());
+
+    for (const auto& u : unnamed) {
+        INFO(u.path);
+        auto data = s->readFile(u.path);
+        REQUIRE(data.has_value());
+        CHECK(storages::common::md5Hash(*data) == u.cKey);
+        CHECK(s->fileExists(u.path));
+        CHECK(s->fileSize(u.path) == std::optional<u64>(u.fileSize));
+        auto info = s->fileInfo(u.path);
+        REQUIRE(info.has_value());
+        CHECK(info->cKey == u.cKey);
+        CHECK(info->fileSize == u.fileSize);
+    }
+
+    // A well-formed key that no ENCODING entry has stays unknown. (All zeros would not do: a zero
+    // key is turned away before the lookup.)
+    const std::string absent(32, '1');
+
+    // A batch takes the same names, next to ordinary ones.
+    std::vector<BatchReadRequest> requests(1);
+    requests[0].path = "a/one.bin";
+    for (const auto& u : unnamed)
+        requests.emplace_back().path = u.path;
+    requests.emplace_back().path = absent;
+    auto const batch = s->readBatch(requests);
+    REQUIRE(batch.size() == unnamed.size() + 2);
+    CHECK(batch.front().data == makeTestData(300, 1));
+    for (size_t i = 0; i < unnamed.size(); ++i) {
+        INFO(unnamed[i].path << ": " << batch[i + 1].error);
+        CHECK(batch[i + 1].success);
+        CHECK(storages::common::md5Hash(batch[i + 1].data) == unnamed[i].cKey);
+    }
+    CHECK_FALSE(batch.back().success);
+
+    CHECK_FALSE(s->readFile(absent).has_value());
+    CHECK_FALSE(s->fileExists(absent));
+    CHECK_FALSE(s->fileSize(absent).has_value());
+    CHECK_FALSE(s->fileInfo(absent).has_value());
+
+    cleanDir(testDir);
+}

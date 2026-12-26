@@ -518,6 +518,7 @@ if(WHITEOUT_ENABLE_CASC)
         src/whiteout/storages/casc/codec/blte.cpp
         src/whiteout/storages/casc/tables/config.cpp
         src/whiteout/storages/casc/tables/index.cpp
+        src/whiteout/storages/casc/tables/local_idx.cpp
         src/whiteout/storages/casc/tables/encoding.cpp
         src/whiteout/storages/casc/roots/root.cpp
         src/whiteout/storages/casc/roots/wow_root.cpp
@@ -525,6 +526,13 @@ if(WHITEOUT_ENABLE_CASC)
         src/whiteout/storages/casc/roots/tvfs_root.cpp
         src/whiteout/storages/casc/roots/mndx_root.cpp
         src/whiteout/storages/casc/mndx_catalog.cpp
+        src/whiteout/storages/casc/raw_store_writer.cpp
+        src/whiteout/storages/casc/manifests.cpp
+        src/whiteout/storages/casc/encoding_editor.cpp
+        src/whiteout/storages/casc/store_verify.cpp
+        src/whiteout/storages/casc/blte_encoder.cpp
+        src/whiteout/storages/casc/mndx_builder.cpp
+        src/whiteout/storages/casc/blte_decoder.cpp
         src/whiteout/storages/casc/roots/mar_stream.cpp
         src/whiteout/storages/casc/roots/mar_builder.cpp
         src/whiteout/storages/casc/roots/mndx_writer.cpp
@@ -533,6 +541,7 @@ if(WHITEOUT_ENABLE_CASC)
         src/whiteout/storages/casc/roots/ow_root.cpp
         src/whiteout/storages/casc/roots/ow/ow_manifest_providers.cpp
         src/whiteout/storages/casc/roots/ow/ow_manifest_crypto.cpp
+        src/whiteout/storages/casc/roots/ow/ow_bundle.cpp
         src/whiteout/storages/casc/roots/ow/ow_resource_graph.cpp
         src/whiteout/storages/casc/roots/s1_root.cpp
         src/whiteout/storages/casc/roots/install_root.cpp

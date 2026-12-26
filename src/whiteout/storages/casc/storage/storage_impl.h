@@ -184,6 +184,7 @@ struct WriteOverlay {
 struct Storage::Impl {
     interfaces::WorkerPool* pool = nullptr;
     u32 localeMask = 0;
+    std::string region; ///< From OpenOptions::region.
     u32 featureFlags =
         StorageFeatureFlags::None; ///< From OpenOptions::flags / OnlineOpenOptions::flags.
 
@@ -326,6 +327,10 @@ struct Storage::Impl {
 
     /// Resolve encoding entry from a RootEntry (tries CKey first, then EKey).
     const EncodingEntry* resolveEncoding(const RootEntry& re) const;
+
+    /// The ENCODING entry whose full CKey @p name spells in 32 hex digits — the name enumerate()
+    /// gives entries no root names. Null for any other name.
+    const EncodingEntry* encodingEntryByCKeyName(std::string_view name) const;
 
     /// Read a file (overlay check + root resolution).
     std::optional<std::vector<u8>> readFileResolved(const OverlayKey& key,

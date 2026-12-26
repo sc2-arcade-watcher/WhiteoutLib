@@ -13,6 +13,7 @@
 #include "../roots/tvfs_root.h"
 #include "../roots/wow_root.h"
 #include "../roots/wow_tvfs_root.h"
+#include "container_slice.h"
 #include "constants.h"
 #include "storage_backend_impl.h"
 #include "storage_impl.h"
@@ -22,6 +23,7 @@
 #include <cctype>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -241,20 +243,19 @@ std::optional<std::vector<u8>> Storage::Impl::resolveRootEntry(
 
     // Container sub-entry: try the in-memory decoded-data cache first.
     if (best->containerOffset != 0 && memCache) {
-        std::array<u8, 16> const cacheKey = !isZeroKey(best->eKey) ? best->eKey : best->cKey;
-        if (auto cached = memCache->view(cacheKey)) {
-            auto off = static_cast<size_t>(best->containerOffset);
-            auto sz = static_cast<size_t>(best->containerSize);
-            if (off + sz <= cached->size()) {
-                size_t const hdrSz = best->headerSize;
-                std::vector<u8> result(hdrSz + sz);
-                if (hdrSz > 0)
-                    std::memcpy(result.data(), best->headerPrefix.data(), hdrSz);
-                std::memcpy(result.data() + hdrSz, cached->data().data() + off, sz);
-                return result;
-            }
+        if (auto cached = memCache->view(containerKey(*best))) {
+            if (auto slice = sliceContainer(cached->data(), *best))
+                return slice;
         }
     }
+
+    // An entry's part of its container, which is kept for the next one.
+    auto const sliceAndKeep = [&](const std::vector<u8>& container) {
+        auto slice = sliceContainer(container, *best);
+        if (slice && memCache)
+            memCache->put(containerKey(*best), container);
+        return slice;
+    };
 
     // Resolve CKey or EKey → index → BLTE.
     std::vector<u8> blteData;
@@ -287,23 +288,8 @@ std::optional<std::vector<u8>> Storage::Impl::resolveRootEntry(
         if (!isZeroKey(best->eKey)) {
             auto data = resolveEKey(best->eKey);
             if (!data.empty()) {
-                if (best->containerOffset != 0) {
-                    auto off = static_cast<size_t>(best->containerOffset);
-                    auto sz = static_cast<size_t>(best->containerSize);
-                    if (off + sz > data.size())
-                        return std::nullopt;
-                    if (memCache) {
-                        std::array<u8, 16> const cacheKey =
-                            !isZeroKey(best->eKey) ? best->eKey : best->cKey;
-                        memCache->put(cacheKey, data);
-                    }
-                    size_t const hdrSz = best->headerSize;
-                    std::vector<u8> result(hdrSz + sz);
-                    if (hdrSz > 0)
-                        std::memcpy(result.data(), best->headerPrefix.data(), hdrSz);
-                    std::memcpy(result.data() + hdrSz, data.data() + off, sz);
-                    return result;
-                }
+                if (best->containerOffset != 0)
+                    return sliceAndKeep(data);
                 return data;
             }
         }
@@ -311,23 +297,8 @@ std::optional<std::vector<u8>> Storage::Impl::resolveRootEntry(
             auto data = resolveCKey(best->cKey);
             if (!data.empty()) {
                 // resolveCKey already decoded — handle container slicing.
-                if (best->containerOffset != 0) {
-                    auto off = static_cast<size_t>(best->containerOffset);
-                    auto sz = static_cast<size_t>(best->containerSize);
-                    if (off + sz > data.size())
-                        return std::nullopt;
-                    if (memCache) {
-                        std::array<u8, 16> const cacheKey =
-                            !isZeroKey(best->eKey) ? best->eKey : best->cKey;
-                        memCache->put(cacheKey, data);
-                    }
-                    size_t const hdrSz = best->headerSize;
-                    std::vector<u8> result(hdrSz + sz);
-                    if (hdrSz > 0)
-                        std::memcpy(result.data(), best->headerPrefix.data(), hdrSz);
-                    std::memcpy(result.data() + hdrSz, data.data() + off, sz);
-                    return result;
-                }
+                if (best->containerOffset != 0)
+                    return sliceAndKeep(data);
                 return data;
             }
         }
@@ -339,22 +310,8 @@ std::optional<std::vector<u8>> Storage::Impl::resolveRootEntry(
     if (!decoded.success)
         return std::nullopt;
 
-    if (best->containerOffset != 0) {
-        auto off = static_cast<size_t>(best->containerOffset);
-        auto sz = static_cast<size_t>(best->containerSize);
-        if (off + sz > decoded.data.size())
-            return std::nullopt;
-        if (memCache) {
-            std::array<u8, 16> const cacheKey = !isZeroKey(best->eKey) ? best->eKey : best->cKey;
-            memCache->put(cacheKey, decoded.data);
-        }
-        size_t const hdrSz = best->headerSize;
-        std::vector<u8> result(hdrSz + sz);
-        if (hdrSz > 0)
-            std::memcpy(result.data(), best->headerPrefix.data(), hdrSz);
-        std::memcpy(result.data() + hdrSz, decoded.data.data() + off, sz);
-        return result;
-    }
+    if (best->containerOffset != 0)
+        return sliceAndKeep(decoded.data);
 
     return std::move(decoded.data);
 }
@@ -368,6 +325,13 @@ const EncodingEntry* Storage::Impl::resolveEncoding(const RootEntry& re) const {
     if (!isZeroKey(re.eKey))
         return encodingTable.findByEKey(re.eKey, kEKeyTruncSize);
     return nullptr;
+}
+
+const EncodingEntry* Storage::Impl::encodingEntryByCKeyName(std::string_view name) const {
+    std::array<u8, 16> cKey{};
+    if (!storages::common::hexDecode(name, cKey.data(), cKey.size()) || isZeroKey(cKey))
+        return nullptr;
+    return encodingTable.findByCKey(cKey);
 }
 
 void Storage::Impl::ensureEncodingReferenced() const {
@@ -442,7 +406,7 @@ std::optional<FileFullInfo> Storage::Impl::fileInfoResolved(
     info.localeFlags = re->localeFlags;
     info.contentFlags = re->contentFlags;
     info.fileDataId = static_cast<i32>(re->fileDataId);
-    info.path = re->path;
+    info.path = re->path.str();
     info.fileSize = re->fileSize; // pre-resolved during load
 
     auto encEntry = resolveEncoding(*re);
@@ -726,7 +690,23 @@ bool Storage::Impl::loadEncodingAndRoot(std::span<const u8> prefetchedEncodingBl
                 CKeyResolver const owResolver = [this](std::span<const u8, 16> cKey) {
                     return resolveCKey(cKey, nullptr);
                 };
-                root = OwRoot::parse(rootData, owResolver, pool);
+                auto owRoot = OwRoot::parse(rootData, owResolver, pool);
+                if (owRoot && isLocal()) {
+                    // A bundle stands in for a file that was never downloaded
+                    // as well as for one that does not exist.
+                    owRoot->attachBundles(
+                        [this](std::span<const u8, 16> cKey) -> std::optional<std::array<u8, 16>> {
+                            auto const* enc = encodingTable.findByCKey(cKey, kEKeyTruncSize);
+                            if (!enc || !isEKeyAvailableLocally(enc->eKey))
+                                return std::nullopt;
+                            return enc->eKey;
+                        },
+                        owResolver, pool);
+                }
+                // Last: an asset may sit in a bundle only another region lists.
+                if (owRoot && !region.empty())
+                    owRoot->keepRegion(region, pool);
+                root = std::move(owRoot);
             }
 
             // S1 / Agent text root (pipe-delimited path|ckey lines).
@@ -810,7 +790,10 @@ bool Storage::Impl::loadEncodingAndRoot(std::span<const u8> prefetchedEncodingBl
                 if (!enc && !isZeroKey(e.eKey))
                     enc = encodingTable.findByEKey(e.eKey, kEKeyTruncSize);
                 if (enc) {
-                    e.fileSize = enc->fileSize;
+                    // A slice of a container found its container, and already
+                    // knows its own size.
+                    if (e.containerOffset == 0)
+                        e.fileSize = enc->fileSize;
                     if (isZeroKey(e.cKey))
                         e.cKey = enc->cKey;
                     markReferenced(m_encodingReferenced[static_cast<size_t>(enc - encBase)]);
@@ -1041,6 +1024,19 @@ std::optional<std::vector<u8>> Storage::readFile(const std::string& cascPath, u3
     OverlayKey const key{normalized, std::nullopt};
     auto entries = m_impl->root ? m_impl->root->findByNormalizedPath(normalized)
                                 : std::vector<const RootEntry*>{};
+    // A name the root doesn't know may be an unnamed entry's CKey, as enumerate() lists it.
+    bool const pendingWrite =
+        m_impl->writeOverlay && m_impl->writeOverlay->pendingWrites.count(key) != 0;
+    if (entries.empty() && !pendingWrite) {
+        if (const EncodingEntry* enc = m_impl->encodingEntryByCKeyName(normalized)) {
+            auto data = m_impl->resolveCKey(enc->cKey);
+            if (data.empty() && enc->fileSize != 0) {
+                s_lastError = kFileNotFound;
+                return std::nullopt;
+            }
+            return data;
+        }
+    }
     return m_impl->readFileResolved(key, entries, localeFlags);
 }
 
@@ -1092,6 +1088,7 @@ std::vector<BatchReadResult> Storage::readBatch(std::span<const BatchReadRequest
     // Phase 0: Overlay check + root lookup.
     std::vector<ResolveWork> toResolve;
     toResolve.reserve(requests.size());
+    std::deque<RootEntry> unnamedEntries; // toResolve points into it, so it must not reallocate.
 
     for (size_t i = 0; i < requests.size(); ++i) {
         auto& req = requests[i];
@@ -1131,6 +1128,17 @@ std::vector<BatchReadResult> Storage::readBatch(std::span<const BatchReadRequest
             else
                 entries = m_impl->root->findByFileDataId(static_cast<u32>(req.fileDataId),
                                                          req.fileIdHint);
+        }
+
+        // A name the root doesn't know may be an unnamed entry's CKey, as in readFile().
+        if (entries.empty() && byPath) {
+            if (const EncodingEntry* enc =
+                    m_impl->encodingEntryByCKeyName(normalizeCascPath(req.path))) {
+                RootEntry& unnamed = unnamedEntries.emplace_back();
+                unnamed.cKey = enc->cKey;
+                unnamed.fileSize = enc->fileSize;
+                entries.push_back(&unnamed);
+            }
         }
 
         if (entries.empty()) {
@@ -1176,23 +1184,13 @@ std::vector<BatchReadResult> Storage::readBatch(std::span<const BatchReadRequest
                 if (!best || best->containerOffset == 0)
                     continue;
 
-                std::array<u8, 16> const cacheKey =
-                    !isZeroKey(best->eKey) ? best->eKey : best->cKey;
-                auto cached = m_impl->memCache->view(cacheKey);
+                auto cached = m_impl->memCache->view(containerKey(*best));
                 if (!cached)
                     continue;
-
-                auto off = static_cast<size_t>(best->containerOffset);
-                auto sz = static_cast<size_t>(best->containerSize);
-                if (off + sz > cached->size())
+                auto slice = sliceContainer(cached->data(), *best);
+                if (!slice)
                     continue;
-
-                size_t const hdrSz = best->headerSize;
-                std::vector<u8> sliced(hdrSz + sz);
-                if (hdrSz > 0)
-                    std::memcpy(sliced.data(), best->headerPrefix.data(), hdrSz);
-                std::memcpy(sliced.data() + hdrSz, cached->data().data() + off, sz);
-                results[work.requestIndex].data = std::move(sliced);
+                results[work.requestIndex].data = std::move(*slice);
                 results[work.requestIndex].success = true;
                 work.cachedResult = true;
             }
@@ -1379,7 +1377,7 @@ std::vector<BatchReadResult> Storage::readBatch(std::span<const BatchReadRequest
         std::array<u8, 16> blobKey{};
         if (const RootEntry* best =
                 selectBestEntry(toResolve[idx].rootEntries, toResolve[idx].localeFlags))
-            blobKey = !isZeroKey(best->eKey) ? best->eKey : best->cKey;
+            blobKey = containerKey(*best);
 
         if (!isZeroKey(blobKey)) {
             auto [it, inserted] = blobToBatch.try_emplace(blobKey, batchEntries.size());
@@ -1418,8 +1416,7 @@ std::vector<BatchReadResult> Storage::readBatch(std::span<const BatchReadRequest
             if (const RootEntry* first = selectBestEntry(toResolve[sharers.front()].rootEntries,
                                                          toResolve[sharers.front()].localeFlags);
                 first && first->containerOffset != 0) {
-                std::array<u8, 16> const cacheKey =
-                    !isZeroKey(first->eKey) ? first->eKey : first->cKey;
+                auto const& cacheKey = containerKey(*first);
                 if (m_impl->backend)
                     m_impl->backend->cacheStore(cacheKey, decoded[d].data);
                 else if (m_impl->memCache)
@@ -1433,19 +1430,13 @@ std::vector<BatchReadResult> Storage::readBatch(std::span<const BatchReadRequest
                 const RootEntry* best = selectBestEntry(toResolve[resolveIdx].rootEntries,
                                                         toResolve[resolveIdx].localeFlags);
                 if (best && best->containerOffset != 0) {
-                    auto off = static_cast<size_t>(best->containerOffset);
-                    auto sz = static_cast<size_t>(best->containerSize);
-                    if (off + sz > decoded[d].data.size()) {
+                    auto slice = sliceContainer(decoded[d].data, *best);
+                    if (!slice) {
                         results[requestIdx].error = "container sub-entry out of bounds";
                         results[requestIdx].success = false;
                         continue;
                     }
-                    size_t const hdrSz = best->headerSize;
-                    std::vector<u8> sliced(hdrSz + sz);
-                    if (hdrSz > 0)
-                        std::memcpy(sliced.data(), best->headerPrefix.data(), hdrSz);
-                    std::memcpy(sliced.data() + hdrSz, decoded[d].data.data() + off, sz);
-                    results[requestIdx].data = std::move(sliced);
+                    results[requestIdx].data = std::move(*slice);
                 } else if (s + 1 == sharers.size()) {
                     results[requestIdx].data = std::move(decoded[d].data);
                 } else {
@@ -1480,7 +1471,9 @@ bool Storage::fileExists(const std::string& cascPath) const {
             return false;
     }
 
-    return m_impl->root && m_impl->root->hasPath(normalized);
+    if (m_impl->root && m_impl->root->hasPath(normalized))
+        return true;
+    return m_impl->encodingEntryByCKeyName(normalized) != nullptr;
 }
 
 bool Storage::fileExists(i32 fileId, FileIdHint hint) const {
@@ -1512,9 +1505,13 @@ std::optional<u64> Storage::fileSize(const std::string& cascPath) const {
         return std::nullopt;
     std::shared_lock const lock(m_impl->mutex);
 
-    auto entries = m_impl->root->findByNormalizedPath(normalizeCascPath(cascPath));
-    if (entries.empty())
+    auto normalized = normalizeCascPath(cascPath);
+    auto entries = m_impl->root->findByNormalizedPath(normalized);
+    if (entries.empty()) {
+        if (const EncodingEntry* enc = m_impl->encodingEntryByCKeyName(normalized))
+            return enc->fileSize;
         return std::nullopt;
+    }
     if (entries[0]->fileSize > 0)
         return entries[0]->fileSize;
 
@@ -1553,8 +1550,20 @@ std::optional<FileFullInfo> Storage::fileInfo(const std::string& cascPath) const
     if (!m_impl->ensureLoaded())
         return std::nullopt;
     std::shared_lock const lock(m_impl->mutex);
-    return m_impl->fileInfoResolved(
-        m_impl->root->findByNormalizedPath(normalizeCascPath(cascPath)));
+    auto normalized = normalizeCascPath(cascPath);
+    auto entries = m_impl->root->findByNormalizedPath(normalized);
+    if (entries.empty()) {
+        const EncodingEntry* enc = m_impl->encodingEntryByCKeyName(normalized);
+        if (!enc)
+            return std::nullopt;
+        FileFullInfo info;
+        info.cKey = enc->cKey;
+        info.eKey = enc->eKey;
+        info.fileSize = enc->fileSize;
+        info.path = normalized;
+        return info;
+    }
+    return m_impl->fileInfoResolved(entries);
 }
 
 std::optional<FileFullInfo> Storage::fileInfo(i32 fileId, FileIdHint hint) const {
@@ -1583,7 +1592,8 @@ void Storage::enumerate(std::function<bool(const EnumerateEntry&)> callback) con
     bool const filterUnavailable = m_impl->filterUnavailableInListings();
 
     EnumerateEntry fe;
-    m_impl->root->enumerateIndexed([&](const RootEntry& re, size_t index) -> bool {
+    m_impl->root->enumerateIndexed([&](const RootEntry& re, size_t index,
+                                       std::string_view path) -> bool {
         if (filterUnavailable && !m_impl->rootEntryAvailable(re, index))
             return true; // skip: known to the root but not downloaded locally
         fe.cKey = re.cKey;
@@ -1596,7 +1606,7 @@ void Storage::enumerate(std::function<bool(const EnumerateEntry&)> callback) con
         fe.localeFlags = re.localeFlags;
         fe.contentFlags = re.contentFlags;
         fe.fileDataId = static_cast<i32>(re.fileDataId);
-        fe.path = re.path;
+        fe.path = path;
         return callback(fe);
     });
 
@@ -1733,17 +1743,17 @@ void Storage::enumerate(const std::string& mask,
     bool const filterUnavailable = m_impl->filterUnavailableInListings();
 
     EnumerateEntry fe;
-    auto rootCallback = [&](const RootEntry& re, size_t index) -> bool {
+    auto rootCallback = [&](const RootEntry& re, size_t index, std::string_view path) -> bool {
         if (!prefix.empty()) {
-            if (re.path.size() < prefix.size())
+            if (path.size() < prefix.size())
                 return true;
             for (size_t i = 0; i < prefix.size(); ++i)
-                if (normChar(re.path[i]) != prefix[i])
+                if (normChar(path[i]) != prefix[i])
                     return true;
         }
 
-        bool const match = !pureSuffix.empty() ? endsWithNorm(re.path, pureSuffix)
-                                               : wildcardMatch(normMask, re.path);
+        bool const match =
+            !pureSuffix.empty() ? endsWithNorm(path, pureSuffix) : wildcardMatch(normMask, path);
         if (!match)
             return true;
 
@@ -1760,7 +1770,7 @@ void Storage::enumerate(const std::string& mask,
         fe.localeFlags = re.localeFlags;
         fe.contentFlags = re.contentFlags;
         fe.fileDataId = static_cast<i32>(re.fileDataId);
-        fe.path = re.path;
+        fe.path = path;
         return callback(fe);
     };
 
@@ -1826,12 +1836,13 @@ std::vector<std::string> Storage::listFiles() const {
             std::count(m_impl->m_entryAvailable.begin(), m_impl->m_entryAvailable.end(), u8(1))));
     }
 
-    m_impl->root->enumerateIndexed([&](const RootEntry& re, size_t index) -> bool {
-        if (re.path.empty())
+    m_impl->root->enumerateIndexed([&](const RootEntry& re, size_t index,
+                                       std::string_view path) -> bool {
+        if (path.empty())
             return true;
         if (filterUnavailable && !m_impl->rootEntryAvailable(re, index))
             return true; // known but not downloaded locally
-        result.push_back(re.path);
+        result.emplace_back(path);
         return true;
     });
     return result;
