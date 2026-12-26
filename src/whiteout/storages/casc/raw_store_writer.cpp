@@ -291,7 +291,7 @@ struct RawStoreWriter::Impl {
             return fail(RawStoreError::BadInput,
                         hexEncode(eKey) + (sameKey ? ": the store already has a blob with this key"
                                                    : ": the key shares its index slot with " +
-                                                         hexEncode16(taken->eKey)));
+                                                         hexEncode(taken->eKey)));
         }
         if (bytes.size() > opts.segmentSize - kSegmentReserved - kArchiveEntryHeaderSize)
             return fail(RawStoreError::BadInput,
@@ -312,7 +312,7 @@ struct RawStoreWriter::Impl {
             return false;
 
         IndexEntry entry;
-        entry.eKey = eKey;
+        std::copy_n(eKey.begin(), entry.eKey.size(), entry.eKey.begin());
         entry.archiveIndex = segmentCount - 1;
         entry.archiveOffset = segmentPosition;
         entry.encodedSize = static_cast<u32>(bytes.size()) + kArchiveEntryHeaderSize;

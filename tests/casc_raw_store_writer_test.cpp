@@ -372,8 +372,7 @@ TEST_CASE("Storage opens a RawStoreWriter store and reads every blob back", "[ca
         entry.cKey = md5Hash(content);
         entry.eKey = blob.key;
         entry.fileSize = content.size();
-        entry.eSpec = "z";
-        encoding.insert(entry);
+        encoding.insert(entry, "z");
         blobs.push_back(std::move(blob));
         return entry.cKey;
     };

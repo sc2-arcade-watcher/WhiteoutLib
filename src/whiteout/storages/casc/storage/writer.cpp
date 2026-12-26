@@ -715,8 +715,7 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         ee.cKey = entry.cKey;
         ee.eKey = entry.eKey;
         ee.fileSize = entry.fileSize;
-        ee.eSpec = buildESpec(entry.compress, entry.fileSize, opts.blteFrameSize);
-        encodingTable.insert(ee);
+        encodingTable.insert(ee, buildESpec(entry.compress, entry.fileSize, opts.blteFrameSize));
     }
 
     // Add D3 subdirectory blob to encoding table (resolver must find it by CKey).
@@ -725,8 +724,7 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         subdirEnc.cKey = storages::common::md5Hash(d3SubdirRaw);
         subdirEnc.eKey = d3SubdirEKey;
         subdirEnc.fileSize = d3SubdirRaw.size();
-        subdirEnc.eSpec = buildESpec(true, d3SubdirRaw.size(), opts.blteFrameSize);
-        encodingTable.insert(subdirEnc);
+        encodingTable.insert(subdirEnc, buildESpec(true, d3SubdirRaw.size(), opts.blteFrameSize));
     }
 
     // Add root to encoding table so resolveCKey(rootCKey) works.
@@ -735,8 +733,7 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         rootEnc.cKey = rootCKey;
         rootEnc.eKey = rootEKey;
         rootEnc.fileSize = rootRaw.size();
-        rootEnc.eSpec = buildESpec(true, rootRaw.size(), opts.blteFrameSize);
-        encodingTable.insert(rootEnc);
+        encodingTable.insert(rootEnc, buildESpec(true, rootRaw.size(), opts.blteFrameSize));
     }
 
     // Build a minimal DOWNLOAD manifest (required by CascLib).
@@ -759,8 +756,7 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
         dlEnc.cKey = downloadCKey;
         dlEnc.eKey = downloadEKey;
         dlEnc.fileSize = downloadRaw.size();
-        dlEnc.eSpec = buildESpec(true, downloadRaw.size(), opts.blteFrameSize);
-        encodingTable.insert(dlEnc);
+        encodingTable.insert(dlEnc, buildESpec(true, downloadRaw.size(), opts.blteFrameSize));
     }
 
     // Serialize encoding table → BLTE-encode → get encoding CKey/EKey.
@@ -840,7 +836,7 @@ bool writeStorage(const std::string& outputDir, std::vector<WriteEntry>& entries
 
         // Record index entry.
         IndexEntry ie;
-        ie.eKey = blob.eKey;
+        std::copy_n(blob.eKey.begin(), ie.eKey.size(), ie.eKey.begin());
         ie.archiveIndex = archiveIndex;
         ie.archiveOffset = archiveOffset;
         ie.encodedSize = encodedSize;
