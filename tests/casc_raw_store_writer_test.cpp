@@ -1509,6 +1509,7 @@ TEST_CASE("RawStoreWriter::append brings a store to another build", "[casc][raw_
         CHECK_FALSE(fs::exists(store.dir.path / "SC2Data/data/shmem"));
         auto const& known = store.old[3];
         checkRefused(writer, writer.addBlob(known.key, known.bytes), RawStoreError::BadInput);
+        CHECK(writer.detail().find("first nine bytes") != std::string::npos);
     }
     CHECK(store.appendAndFinish() == 0);
     store.checkComplete(store.before);
