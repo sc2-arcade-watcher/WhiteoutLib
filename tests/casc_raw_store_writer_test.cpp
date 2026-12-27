@@ -590,6 +590,7 @@ TEST_CASE("RawStoreWriter refuses wrong calls", "[casc][raw_store]") {
         auto almost = blob.key;
         almost[9] ^= 1;
         checkRefused(writer, writer.addRawBlob(almost, noise(20, 1)), RawStoreError::BadInput);
+        CHECK(writer.detail().find("first nine bytes") != std::string::npos);
     }
     SECTION("a key whose index slot is taken") {
         // IndexTable folds byte 8 into byte 0, so these two different keys share a slot.
