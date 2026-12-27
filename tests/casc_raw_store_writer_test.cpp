@@ -590,6 +590,7 @@ TEST_CASE("RawStoreWriter refuses wrong calls", "[casc][raw_store]") {
         auto almost = blob.key;
         almost[9] ^= 1;
         checkRefused(writer, writer.addRawBlob(almost, noise(20, 1)), RawStoreError::BadInput);
+        CHECK(writer.detail().find("first nine bytes") != std::string::npos);
     }
     SECTION("a key whose index slot is taken") {
         // IndexTable folds byte 8 into byte 0, so these two different keys share a slot.
@@ -1508,6 +1509,7 @@ TEST_CASE("RawStoreWriter::append brings a store to another build", "[casc][raw_
         CHECK_FALSE(fs::exists(store.dir.path / "SC2Data/data/shmem"));
         auto const& known = store.old[3];
         checkRefused(writer, writer.addBlob(known.key, known.bytes), RawStoreError::BadInput);
+        CHECK(writer.detail().find("first nine bytes") != std::string::npos);
     }
     CHECK(store.appendAndFinish() == 0);
     store.checkComplete(store.before);

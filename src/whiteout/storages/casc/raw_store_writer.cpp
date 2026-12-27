@@ -352,13 +352,16 @@ struct RawStoreWriter::Impl {
                         hexEncode(eKey) + ": the journal says that this blob was removed");
         if (held)
             return fail(RawStoreError::BadInput,
-                        hexEncode(eKey) + ": the store already has a blob with this key");
+                        hexEncode(eKey) +
+                            ": the store already has a blob whose key has the same first nine bytes");
         if (const IndexEntry* taken = index.insertWouldReplace(eKey)) {
-            bool const sameKey = std::equal(eKey.begin(), eKey.begin() + 9, taken->eKey.begin());
+            bool const sameStart = std::equal(taken->eKey.begin(), taken->eKey.end(), eKey.begin());
             return fail(RawStoreError::BadInput,
-                        hexEncode(eKey) + (sameKey ? ": the store already has a blob with this key"
-                                                   : ": the key shares its index slot with " +
-                                                         hexEncode(taken->eKey)));
+                        hexEncode(eKey) +
+                            (sameStart ? ": the store already has a blob whose key has the same "
+                                         "first nine bytes"
+                                       : ": the key shares its index slot with " +
+                                             hexEncode(taken->eKey)));
         }
         if (bytes.size() > opts.segmentSize - kSegmentReserved - kArchiveEntryHeaderSize)
             return fail(RawStoreError::BadInput,
